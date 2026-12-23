@@ -47,9 +47,11 @@ luci-i18n-package-manager-zh-cn
 luci-compat
 luci-lua-runtime
 ucode-mod-lua
-!dnsmasq-full
+!dnsmasq
+dnsmasq-full
+!dnsmasq_full_dhcpv6
+dnsmasq_full_nftset
 !dnsmasq_full_ipset
-dnsmasq
 ip-full
 luci-i18n-frpc-zh-cn
 luci-i18n-zerotier-zh-cn
@@ -76,6 +78,11 @@ kmod-usb-net
 kmod-usb-net-rndis
 kmod-usb-net-cdc-ncm
 kmod-usb-net-cdc-eem
+kmod-usb-storage
+kmod-usb-storage-uas
+kmod-fs-ext4
+block-mount
+e2fsprogs
 iptables-nft
 ip6tables-nft
 iptables-mod-conntrack-extra
