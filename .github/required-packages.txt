@@ -123,12 +123,56 @@ kmod-ovpn-backports
 # ---------------------------------------------------------------
 # 机型专属功能包（FXS 电话 / FTTR）由 diy-part1.sh 注入 image/Makefile 的
 # DEVICE_PACKAGES，只按机型生效，不放进全局必选清单；这里只保留互斥保护。
+# 注：rtl9617c-fxs-v90d 现网已安装且保持配置 enabled=0，本次按现网包名超集
+# 保留该包（安装包不等于启用服务），不再作为必须禁用的包。
 # ---------------------------------------------------------------
 !tyfza1-fttr-olt
-!rtl9617c-fxs-v90d
 
 # ---------------------------------------------------------------
 # IPTV v2 融合套件（rtl9617c feed: luci-app-rtl9617c-iptv-v2）
 # 注：主包由 workflow 的 rtl9617c_iptv_v2 开关选择；WITH_RTP2HTTPD 固定关闭。
 # ---------------------------------------------------------------
 !luci-app-rtl9617c-iptv-v2_WITH_RTP2HTTPD
+
+# ---------------------------------------------------------------
+# 2026-12-23 与当前路由器已安装包对齐（一次补齐）
+# 37 个现网独有包 + luci-app-fttr（使 FTTR 中文包依赖/校验显式化）
+# ---------------------------------------------------------------
+luci-app-fttr
+autocore
+bash
+ca-certificates
+coreutils
+coreutils-base64
+coreutils-nohup
+coreutils-timeout
+iptables-mod-extra
+kmod-ipt-extra
+kmod-netlink-diag
+kmod-sched-ets
+kmod-sched-mqprio
+kmod-sched-mqprio-common
+libcap
+libcap-bin
+libreadline8
+libruby4.0
+libyaml
+luci-app-rtl9617c-multiwan
+luci-app-rtl9617c-pon-bridge
+luci-i18n-fttr-zh-cn
+luci-i18n-rtl9617c-multiwan-zh-cn
+luci-i18n-rtl9617c-pon-bridge-zh-cn
+openssl-util
+rtl9617c-fxs-v90d
+rtl9617c-mwan-tcn
+rtp2httpd
+ruby
+ruby-bigdecimal
+ruby-date
+ruby-digest
+ruby-enc
+ruby-pstore
+ruby-psych
+ruby-stringio
+ruby-yaml
+unzip
