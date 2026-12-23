@@ -37,7 +37,7 @@ fi
 #
 # 上游 image/Makefile 已用 DEVICE_PACKAGES 把 WiFi 限定在带无线的机型；
 # 这里把同样按硬件裁剪的 FXS 扩展包和 FTTR 包补进对应机型的 DEVICE_PACKAGES：
-#   - FXS：仅带电话口的机型，补 kmod-sound-core / H.248 / LuCI / 中文
+#   - FXS：仅带电话口的机型，补 kmod-sound-core / H.248 / v90d / LuCI / 中文
 #   - FTTR：仅天邑 TYFZA1 四款（2.5G/4GE × FPGA/ASIC），补 openwrt-fttr + LuCI + 驱动
 # 无 WiFi / 无电话 / 无 FTTR 的机型不会从全局配置继承这些包。
 # 旧 fork（如 jsntit）没有汇总变量时跳过并发出 warning。
@@ -70,7 +70,8 @@ if FTTR_VAR not in s:
             replacement = (
                 "RTL9617C_FXS_PACKAGES := \\\n"
                 "\taudio-support kmod-sound-core kmod-rtl9617c-fxs rtl9617c-fxs-tools \\\n"
-                "\trtl9617c-fxs-h248 luci-app-rtl9617c-fxs luci-i18n-rtl9617c-fxs-zh-cn\n"
+                "\trtl9617c-fxs-h248 rtl9617c-fxs-v90d luci-app-rtl9617c-fxs \\\n"
+                "\tluci-i18n-rtl9617c-fxs-zh-cn\n"
             )
         else:
             replacement = "RTL9617C_FXS_PACKAGES :=\n"
@@ -80,7 +81,7 @@ if FTTR_VAR not in s:
                 "\topenwrt-fttr luci-app-fttr kmod-tyfza1-cane-fpga\n"
             )
         s = s[:m.start()] + replacement + s[m.end():]
-    elif "kmod-sound-core" not in s or "luci-app-rtl9617c-fxs" not in s:
+    elif "kmod-sound-core" not in s or "rtl9617c-fxs-v90d" not in s or "luci-app-rtl9617c-fxs" not in s:
         print("::error::RTL9617C_FXS_PACKAGES 定义与预期不符，无法注入机型功能包")
         sys.exit(1)
 
