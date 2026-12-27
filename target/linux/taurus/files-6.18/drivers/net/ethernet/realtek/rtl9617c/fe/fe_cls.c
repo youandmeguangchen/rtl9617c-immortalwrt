@@ -1085,17 +1085,31 @@ static int cls_cmd_flush(struct rtl_fe *fe, const char *which)
 	}
 
 	mutex_lock(&st->lock);
-	for (p = p_start; p < p_end; p++) {
-		unsigned int max_rows = cls_profile_user_rows(p);
+	{
+		int flush_err = 0;
 
-		for (slot = 0; slot < max_rows; slot++) {
-			if (st->rules[p][slot].active &&
-			    !st->rules[p][slot].is_tail)
-				cls_hw_remove_locked(fe, p, slot);
+		for (p = p_start; p < p_end && !flush_err; p++) {
+			unsigned int max_rows = cls_profile_user_rows(p);
+
+			for (slot = 0; slot < max_rows; slot++) {
+				if (!st->rules[p][slot].active ||
+				    st->rules[p][slot].is_tail)
+					continue;
+				flush_err = cls_hw_remove_locked(fe, p, slot);
+				/*
+				 * Keep the software rule when the hardware
+				 * pair could not be cleared: the caller
+				 * must be able to retry, and a rule reported
+				 * as removed while active in hardware is
+				 * worse than the error itself.
+				 */
+				if (flush_err)
+					break;
+			}
 		}
+		mutex_unlock(&st->lock);
+		return flush_err;
 	}
-	mutex_unlock(&st->lock);
-	return 0;
 }
 
 static const char *cls_act_name(enum rtl_fe_cls_act_kind a)
@@ -1408,23 +1422,35 @@ int rtl_fe_cls_port_pol3_sync_locked(struct rtl_fe *fe)
 	return ret;
 }
 
-void rtl_fe_cls_port_pol3_clear_locked(struct rtl_fe *fe)
+int rtl_fe_cls_port_pol3_clear_locked(struct rtl_fe *fe)
 {
 	struct rtl_fe_cls_state *st;
 	unsigned int port_id;
+	int ret, err = 0;
 
 	if (!fe || !fe->cls)
-		return;
+		return 0;
 	st = fe->cls;
 
 	mutex_lock(&st->lock);
 	for (port_id = 0; port_id < RTL_FE_CLS_PORT_POL3_SLOTS; port_id++) {
 		if (!st->port_pol3_slot[port_id])
 			continue;
-		rtl_fe_cls_clear_pair(fe, cls_port_pol3_hw_row(port_id));
+		ret = rtl_fe_cls_clear_pair(fe, cls_port_pol3_hw_row(port_id));
+		if (ret) {
+			/* Keep the slot ownership so a later clear/sync can
+			 * retry; clearing the software record while the
+			 * hardware policy is still installed would make the
+			 * next sync skip it.
+			 */
+			if (!err)
+				err = ret;
+			continue;
+		}
 		st->port_pol3_slot[port_id] = 0;
 	}
 	mutex_unlock(&st->lock);
+	return err;
 }
 
 int rtl_fe_cls_init(struct rtl_fe *fe)
@@ -1439,11 +1465,21 @@ int rtl_fe_cls_init(struct rtl_fe *fe)
 void rtl_fe_cls_exit(struct rtl_fe *fe)
 {
 	struct rtl_fe_cls_state *st = fe->cls;
+	int ret;
 
 	if (!st)
 		return;
-	cls_cmd_flush(fe, "all");
-	rtl_fe_cls_port_pol3_clear_locked(fe);
+	ret = cls_cmd_flush(fe, "all");
+	if (!ret)
+		ret = rtl_fe_cls_port_pol3_clear_locked(fe);
+	if (ret) {
+		/* Hardware rules are still active: keep the software state
+		 * so a later retry/flush can still address them instead of
+		 * freeing ownership and leaving invisible hardware entries.
+		 */
+		dev_warn(fe->dev, "cls exit cleanup failed: %d\n", ret);
+		return;
+	}
 	fe->cls = NULL;
 	mutex_destroy(&st->lock);
 	kfree(st);

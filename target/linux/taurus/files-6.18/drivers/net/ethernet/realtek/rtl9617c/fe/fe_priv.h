@@ -141,6 +141,14 @@ struct rtl_fe_flow {
 	struct rhash_head node;
 	struct list_head list;
 	struct list_head retry;
+	/*
+	 * Netfilter flow_offload_rule_alloc() assigns a brand new cookie on
+	 * every hardware re-add (refresh), so a flow can be reachable under
+	 * more than one cookie over its life.  The flow is only destroyed by
+	 * the binding that currently owns it: a late DESTROY from an older
+	 * cookie must not tear down the replacement rule.
+	 */
+	u64 owner_cookie;
 	struct list_head bridge_list;
 	struct list_head mcast_l3_list;
 	struct rcu_head rcu;

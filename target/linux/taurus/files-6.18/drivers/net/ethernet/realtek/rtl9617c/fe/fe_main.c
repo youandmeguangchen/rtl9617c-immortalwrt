@@ -1854,6 +1854,12 @@ static int rtl_fe_police_free(struct rtl_te_flow *te, u8 slot, bool *owned)
 
 	ret = rtl_te_policer_free(te, slot);
 	if (ret == -EINVAL) {
+		/*
+		 * The slot bit is no longer set (debugfs, audit clear or a
+		 * hardware reset already reclaimed it): treat as already
+		 * released instead of retrying forever.  Count it so a
+		 * persistent mismatch is still visible.
+		 */
 		*owned = false;
 		return 0;
 	}
@@ -2835,7 +2841,15 @@ retry:
 		rtl_fe_mcast_l3_revoke(fe, flow);
 	if (list_empty(&flow->retry))
 		list_add_tail(&flow->retry, &fe->retries);
-	queue_delayed_work(system_wq, &fe->cleanup_work, HZ);
+	/*
+	 * Re-arm cleanup_work from here so every caller that ignores the
+	 * failure (bridge/mcast work, flush, netdev events) still gets its
+	 * retry.  queue_delayed_work() returns false without touching the
+	 * timer when the work is currently executing (i.e. we are inside
+	 * rtl_fe_cleanup_work()), so use mod_delayed_work(), which requeues
+	 * even a running work item.
+	 */
+	mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
 	return ret;
 }
 
@@ -3502,6 +3516,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 		return ret;
 	}
 	flow->hashed = true;
+	flow->owner_cookie = flow->cookie;
 	list_add_tail(&flow->list, &fe->flows);
 
 	if (data->kind != RTL_FE_RULE_BRIDGE && !data->action.bridge) {
@@ -3851,14 +3866,18 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 	mutex_lock(&fe->lock);
 	switch (cls->command) {
 	case FLOW_CLS_REPLACE:
-		if (!list_empty(&fe->retries)) {
-			ret = -EAGAIN;
-		} else {
-			ret = rtl_fe_parse_finish(port, &data, out_dev);
-			if (!ret) {
-				data.binding = binding;
-				ret = rtl_fe_install(port, &data, cls->cookie, NULL);
-			}
+		/*
+		 * A busy fe->retries list only means a previous deletion is
+		 * still being retried; it must not block unrelated new flows.
+		 * The old global gate turned a single failed teardown into a
+		 * one-second window in which every new flow on every port got
+		 * -EAGAIN (and Linux does not retry those until the next
+		 * refresh, leaving them software-only).
+		 */
+		ret = rtl_fe_parse_finish(port, &data, out_dev);
+		if (!ret) {
+			data.binding = binding;
+			ret = rtl_fe_install(port, &data, cls->cookie, NULL);
 		}
 		break;
 	case FLOW_CLS_DESTROY:
@@ -3867,6 +3886,12 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 			ret = -ENOENT;
 		else if (flow->deleting)
 			ret = -EAGAIN;
+		else if (READ_ONCE(flow->owner_cookie) != cls->cookie)
+			/*
+			 * This cookie was superseded by a refresh re-add
+			 * under a new cookie; do not destroy the live rule.
+			 */
+			ret = -ENOENT;
 		else
 			ret = rtl_fe_delete(fe, flow);
 		rtl_fe_collect_ports(fe);
@@ -4298,7 +4323,22 @@ static int rtl_fe_disable_locked(struct rtl_fe *fe)
 				ret = err;
 			cond_resched();
 		}
-		rtl_fe_cls_port_pol3_clear_locked(fe);
+		/*
+		 * Flows whose teardown failed stay in fe->retries; restoring
+		 * the hardware now would abandon them (and their hardware
+		 * table entries) while the software still owns them.  Let
+		 * cleanup_work drain the queue first and re-try the restore.
+		 */
+		if (!list_empty(&fe->retries)) {
+			if (!ret)
+				ret = -EBUSY;
+			mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
+			rtl_fe_collect_ports(fe);
+			return ret;
+		}
+		err = rtl_fe_cls_port_pol3_clear_locked(fe);
+		if (err && !ret)
+			ret = err;
 		err = rtl_fe_restore(fe);
 		if (err && !ret)
 			ret = err;
