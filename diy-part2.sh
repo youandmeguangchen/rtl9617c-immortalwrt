@@ -58,3 +58,9 @@ fi
 echo "=========================================="
 echo "diy-part2.sh 完成"
 echo "=========================================="
+
+# --- P0: ensure FTTR packages from rtl9617c feed are installed (feeds install -a skips nested dirs) ---
+if [ -x ./scripts/feeds ] && [ -d feeds/rtl9617c ]; then
+  ./scripts/feeds install -f -p rtl9617c openwrt-fttr || true
+  ./scripts/feeds install -f -p rtl9617c tyfza1-cane-fpga || true
+fi
