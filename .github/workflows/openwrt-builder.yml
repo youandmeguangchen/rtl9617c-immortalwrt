@@ -302,6 +302,9 @@ jobs:
         ./scripts/feeds install -a
         if [ -d feeds/rtl9617c ]; then
           ./scripts/feeds install -a -f -p rtl9617c
+          # feeds install -a skips packages in nested feed subdirs (openwrt-fttr/fttr)
+          ./scripts/feeds install -f -p rtl9617c openwrt-fttr || true
+          ./scripts/feeds install -f -p rtl9617c tyfza1-cane-fpga || true
         fi
 
     - name: Load custom configuration
