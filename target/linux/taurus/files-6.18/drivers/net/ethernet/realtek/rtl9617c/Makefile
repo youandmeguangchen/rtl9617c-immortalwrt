@@ -11,6 +11,7 @@ rtl9617c-ni-$(CONFIG_RTL9617C_FE) += fe/fe_main.o fe/fe_hw.o fe/fe_itu.o \
 				     fe/fe_bridge.o fe/fe_mcast.o \
 				     fe/fe_mcast_l3.o \
 				     fe/fe_napt6.o fe/fe_tunnel.o fe/fe_cls.o
+rtl9617c-ni-$(CONFIG_RTL9617C_TEST_FAILPOINTS) += fe/fe_test.o
 
 obj-$(CONFIG_RTL9617C_WIFI) += rtl9617c-wifi.o
 

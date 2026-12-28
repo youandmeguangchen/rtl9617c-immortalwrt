@@ -1071,6 +1071,7 @@ static int cls_cmd_flush(struct rtl_fe *fe, const char *which)
 {
 	struct rtl_fe_cls_state *st = fe->cls;
 	unsigned int p, p_start = 0, p_end = RTL_FE_CLS_PROFILES, slot;
+	int ret;
 
 	if (which && *which) {
 		if (!strcmp(which, "wan") || !strcmp(which, "0")) {
@@ -1083,6 +1084,9 @@ static int cls_cmd_flush(struct rtl_fe *fe, const char *which)
 			return -EINVAL;
 		}
 	}
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_CLS_FLUSH, -EIO);
+	if (ret)
+		return ret;
 
 	mutex_lock(&st->lock);
 	{
@@ -1432,6 +1436,9 @@ int rtl_fe_cls_port_pol3_clear_locked(struct rtl_fe *fe)
 		return 0;
 	st = fe->cls;
 
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_POL3_CLEAR, -EIO);
+	if (ret)
+		return ret;
 	mutex_lock(&st->lock);
 	for (port_id = 0; port_id < RTL_FE_CLS_PORT_POL3_SLOTS; port_id++) {
 		if (!st->port_pol3_slot[port_id])
@@ -1469,6 +1476,9 @@ int rtl_fe_cls_exit(struct rtl_fe *fe)
 
 	if (!st)
 		return 0;
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_CLS_EXIT, -EIO);
+	if (ret)
+		return ret;
 	ret = cls_cmd_flush(fe, "all");
 	if (!ret)
 		ret = rtl_fe_cls_port_pol3_clear_locked(fe);

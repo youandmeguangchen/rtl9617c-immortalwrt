@@ -52,6 +52,11 @@ on:
         description: '使用的配置文件（一般留 auto）'
         required: false
         default: 'auto'
+      kernel_test_config:
+        description: '仅测试构建的内核配置片段（configs/kernel-test-l1.config / l2 / l3；生产构建留空）'
+        required: false
+        default: ''
+        type: string
       upload_release:
         description: '发布到 Release'
         required: true
@@ -189,6 +194,7 @@ env:
   # 机型：下拉选择优先，profile_custom 填了则覆盖（用于 all 之外的临时机型）
   PROFILE: ${{ github.event.inputs.profile_custom || github.event.inputs.profile || 'youhua_pt1500_h10_2p5g' }}
   CONFIG_NAME: ${{ github.event.inputs.config_file || 'auto' }}
+  KERNEL_TEST_CONFIG: ${{ github.event.inputs.kernel_test_config || '' }}
 
   UPLOAD_BIN_DIR: false
   UPLOAD_FIRMWARE: true
@@ -765,6 +771,29 @@ jobs:
         fi
         echo "✅ 可选插件/额外包校验通过: $(tr '\n' ' ' < "$OPTIONAL_PACKAGES_FILE")"
 
+    - name: 应用可选测试内核配置
+      run: |
+        set -euo pipefail
+        if [ -z "${KERNEL_TEST_CONFIG}" ]; then
+          echo "未指定测试内核配置（生产构建）"
+          exit 0
+        fi
+        case "${KERNEL_TEST_CONFIG}" in
+          configs/kernel-test-l1.config|configs/kernel-test-l2.config|configs/kernel-test-l3.config)
+            ;;
+          *)
+            echo "::error::测试内核配置仅允许 configs/kernel-test-l1.config / l2 / l3"
+            exit 1
+            ;;
+        esac
+        if [ ! -f "$GITHUB_WORKSPACE/${KERNEL_TEST_CONFIG}" ]; then
+          echo "::error::找不到测试内核配置片段: ${KERNEL_TEST_CONFIG}"
+          exit 1
+        fi
+        mkdir -p "$GITHUB_WORKSPACE/env"
+        cp "$GITHUB_WORKSPACE/${KERNEL_TEST_CONFIG}" "$GITHUB_WORKSPACE/env/kernel-config"
+        echo "✅ 已加载测试内核配置片段: ${KERNEL_TEST_CONFIG}（不会发布 Release）"
+
     # =========================================================
     # 工具链缓存
     #
@@ -1124,6 +1153,33 @@ jobs:
         echo "DEVICE_NAME=_${DN}" >> "$GITHUB_ENV"
         echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
 
+    - name: 校验测试内核配置已合并
+      if: env.KERNEL_TEST_CONFIG != ''
+      run: |
+        set -euo pipefail
+        KCONFIG=$(find /workdir/openwrt/build_dir/target-*/linux-*/linux-* \
+          -maxdepth 1 -name .config -type f 2>/dev/null | head -n 1)
+        if [ -z "${KCONFIG}" ]; then
+          echo "::error::找不到构建后的内核合并 .config"
+          exit 1
+        fi
+        echo "内核合并配置: ${KCONFIG}"
+        FAIL=0
+        while IFS= read -r line; do
+          case "${line}" in
+            CONFIG_*=*)
+              if ! grep -qxF "${line}" "${KCONFIG}"; then
+                echo "::error::测试内核配置未生效: ${line}"
+                FAIL=1
+              fi
+              ;;
+          esac
+        done < "$GITHUB_WORKSPACE/${KERNEL_TEST_CONFIG}"
+        if [ "${FAIL}" -ne 0 ]; then
+          exit 1
+        fi
+        echo "✅ 测试内核配置片段逐项生效: ${KERNEL_TEST_CONFIG}"
+
     - name: Save toolchain cache
       # 保存条件 = 「key 没有精确存在」（cache-hit != 'true'）。
       #
@@ -1231,7 +1287,7 @@ jobs:
 
     - name: Generate release tag
       id: tag
-      if: steps.compile.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: steps.compile.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true' && env.KERNEL_TEST_CONFIG == '' && !cancelled()
       run: |
         echo "release_tag=taurus-$(date +"%Y.%m.%d-%H%M")" >> "$GITHUB_OUTPUT"
         {
@@ -1267,7 +1323,7 @@ jobs:
     #   keep_latest: 3  → 只留最新 3 个
     #   delete_tags: true → --cleanup-tag 连 tag 一起删
     - name: Remove old Releases
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
+      if: env.UPLOAD_RELEASE == 'true' && env.KERNEL_TEST_CONFIG == '' && !cancelled()
       env:
         GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       run: |

@@ -26,6 +26,16 @@ config RTL9617C_FE
 	  Offload routed and bridged flows to the RTL9617C flow engine
 	  through the flow block API (tc flower, netfilter flowtable).
 
+config RTL9617C_TEST_FAILPOINTS
+	bool "Test-only FE failpoints and error classification"
+	depends on RTL9617C_FE && DEBUG_FS
+	default n
+	help
+	  Test-only debugfs failpoints, synthetic trigger commands and
+	  stage/errno/command error classification for the flow engine.
+	  Injection is disabled by default (count-only until armed). This
+	  option must never be enabled in a production image.
+
 config RTL9617C_BOSA
 	tristate "Optical front end (BOSA) support"
 	depends on I2C

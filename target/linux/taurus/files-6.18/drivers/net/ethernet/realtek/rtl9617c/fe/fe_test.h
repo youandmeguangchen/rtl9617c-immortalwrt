@@ -1,0 +1,185 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef RTL9617C_FE_TEST_H
+#define RTL9617C_FE_TEST_H
+
+#include <linux/atomic.h>
+#include <linux/spinlock.h>
+#include <linux/types.h>
+
+struct rtl_fe;
+
+/*
+ * Test-only error classification and deterministic failpoints for the FE
+ * driver.  CONFIG_RTL9617C_TEST_FAILPOINTS is default n and must never be set
+ * in a production image.
+ */
+enum rtl_fe_test_cmd {
+	RTL_FE_TEST_CMD_REPLACE = 0,
+	RTL_FE_TEST_CMD_STATS,
+	RTL_FE_TEST_CMD_DESTROY,
+	RTL_FE_TEST_CMD_OTHER,
+	RTL_FE_TEST_CMD_MAX,
+};
+
+enum rtl_fe_test_err {
+	RTL_FE_TEST_ERR_EOPNOTSUPP = 0,
+	RTL_FE_TEST_ERR_ENOENT,
+	RTL_FE_TEST_ERR_EEXIST,
+	RTL_FE_TEST_ERR_EAGAIN,
+	RTL_FE_TEST_ERR_ENODEV,
+	RTL_FE_TEST_ERR_ENOMEM,
+	RTL_FE_TEST_ERR_ENOSPC,
+	RTL_FE_TEST_ERR_EINVAL,
+	RTL_FE_TEST_ERR_EIO,
+	RTL_FE_TEST_ERR_EBUSY,
+	RTL_FE_TEST_ERR_EOVERFLOW,
+	RTL_FE_TEST_ERR_EFAULT,
+	RTL_FE_TEST_ERR_OTHER,
+	RTL_FE_TEST_ERR_MAX,
+};
+
+enum rtl_fe_test_stage {
+	RTL_FE_TEST_STAGE_CB_TYPE = 0,
+	RTL_FE_TEST_STAGE_CB_NO_META,
+	RTL_FE_TEST_STAGE_CB_PORT_MISMATCH,
+	RTL_FE_TEST_STAGE_CB_PORT_RETIRED,
+	RTL_FE_TEST_STAGE_CB_DISABLED,
+	RTL_FE_TEST_STAGE_CB_UNSUPPORTED_CMD,
+	RTL_FE_TEST_STAGE_LOOKUP_FAST_STATS,
+	RTL_FE_TEST_STAGE_LOOKUP_FAST_DESTROY,
+	RTL_FE_TEST_STAGE_PARSE_PREPARE,
+	RTL_FE_TEST_STAGE_PARSE_FINISH,
+	RTL_FE_TEST_STAGE_INSTALL,
+	RTL_FE_TEST_STAGE_DESTROY_LOOKUP,
+	RTL_FE_TEST_STAGE_DESTROY_DELETING,
+	RTL_FE_TEST_STAGE_DESTROY_OWNER,
+	RTL_FE_TEST_STAGE_DESTROY_DELETE,
+	RTL_FE_TEST_STAGE_STATS_LOOKUP,
+	RTL_FE_TEST_STAGE_STATS_READ,
+	RTL_FE_TEST_STAGE_DEFAULT,
+	RTL_FE_TEST_STAGE_MAX,
+};
+
+enum rtl_fe_test_point {
+	/* Armed through the persistent global node before a bind/probe. */
+	RTL_FE_TEST_PT_CREATE_SAVED = 0,
+	RTL_FE_TEST_PT_CREATE_HASH,
+	RTL_FE_TEST_PT_CREATE_DMA,
+	RTL_FE_TEST_PT_CREATE_BRIDGE,
+	RTL_FE_TEST_PT_CREATE_NETDEV_NOTIFIER,
+	RTL_FE_TEST_PT_CREATE_NETEVENT_NOTIFIER,
+	RTL_FE_TEST_PT_PROBE_PORTS,
+	/* Runtime points live in struct rtl_fe. */
+	RTL_FE_TEST_PT_PREPARE,
+	RTL_FE_TEST_PT_RESTORE,
+	RTL_FE_TEST_PT_DISABLE,
+	RTL_FE_TEST_PT_CLS_EXIT,
+	RTL_FE_TEST_PT_CLS_FLUSH,
+	RTL_FE_TEST_PT_POL3_CLEAR,
+	RTL_FE_TEST_PT_DELETE_ENTRY,
+	RTL_FE_TEST_PT_DELETE_CACHE,
+	RTL_FE_TEST_PT_CLEANUP_WORK,
+	RTL_FE_TEST_PT_TUNNEL_EIF_ALLOC,
+	RTL_FE_TEST_PT_TUNNEL_CONTROL_WRITE,
+	RTL_FE_TEST_PT_TUNNEL_CONTENT_WRITE,
+	RTL_FE_TEST_PT_TUNNEL_CONTENT2_WRITE,
+	RTL_FE_TEST_PT_TUNNEL_CONTROL_FREE,
+	RTL_FE_TEST_PT_TUNNEL_CONTENT_FREE,
+	RTL_FE_TEST_PT_TUNNEL_CONTENT2_FREE,
+	RTL_FE_TEST_PT_TUNNEL_EIF_FREE,
+	RTL_FE_TEST_PT_TUNNEL_CLS_WRITE,
+	RTL_FE_TEST_PT_TUNNEL_CLS_MARK,
+	RTL_FE_TEST_PT_CLS_CLEAR_PAIR,
+	RTL_FE_TEST_PT_MAX,
+};
+
+#define RTL_FE_TEST_PROBE_POINT_COUNT RTL_FE_TEST_PT_PREPARE
+
+#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
+struct rtl_fe_test_point_state {
+	bool enabled;
+	u32 fail_nth;
+	u32 fail_count;
+	int fail_errno;
+	u64 hits;
+	u64 injected;
+	u64 seq;
+};
+
+struct rtl_fe_test {
+	struct rtl_fe *fe;
+	bool initialized;
+	spinlock_t lock;
+	struct rtl_fe_test_point_state points[RTL_FE_TEST_PT_MAX];
+	atomic64_t stats[RTL_FE_TEST_CMD_MAX][RTL_FE_TEST_STAGE_MAX]
+			[RTL_FE_TEST_ERR_MAX];
+	atomic64_t cmd_calls[RTL_FE_TEST_CMD_MAX];
+	atomic64_t cmd_ok[RTL_FE_TEST_CMD_MAX];
+	int last_tunnel_index;
+	char last[192];
+};
+
+void rtl_fe_test_state_init(struct rtl_fe *fe);
+void rtl_fe_test_global_init(void);
+void rtl_fe_test_global_exit(void);
+void rtl_fe_test_debugfs_init(struct rtl_fe *fe);
+int rtl_fe_test_fail(struct rtl_fe *fe, enum rtl_fe_test_point point,
+		     int default_errno);
+void rtl_fe_test_err(struct rtl_fe *fe, enum rtl_fe_test_cmd cmd,
+		     enum rtl_fe_test_stage stage, int err);
+enum rtl_fe_test_cmd rtl_fe_test_cmd_enter(struct rtl_fe *fe, int command);
+void rtl_fe_test_cmd_ok(struct rtl_fe *fe, enum rtl_fe_test_cmd cmd);
+
+/* Hooks in fe_main.c so the debugfs test command can drive real paths. */
+int rtl_fe_test_disable(struct rtl_fe *fe);
+int rtl_fe_test_enable(struct rtl_fe *fe);
+
+#define RTL_FE_TEST_FAIL(fe, point, err) \
+	rtl_fe_test_fail((fe), (point), (err))
+#define RTL_FE_TEST_CB_DECL(cmd, stage) \
+	enum rtl_fe_test_cmd cmd; enum rtl_fe_test_stage stage
+#define RTL_FE_TEST_CB_ENTER(fe, cls, cmd) \
+	do { (cmd) = rtl_fe_test_cmd_enter((fe), (cls)->command); } while (0)
+#define RTL_FE_TEST_CB_ENTER_CLS(fe, cond, cls, cmd) \
+	do { \
+		(cmd) = rtl_fe_test_cmd_enter((fe), \
+					     (cond) ? (cls)->command : -1); \
+	} while (0)
+#define RTL_FE_TEST_CB_ENTER_OTHER(fe, cmd) \
+	do { (cmd) = rtl_fe_test_cmd_enter((fe), -1); } while (0)
+#define RTL_FE_TEST_STAGE(stage, value) \
+	do { (stage) = (value); } while (0)
+#define RTL_FE_TEST_OK_RETURN(fe, cmd) \
+	do { rtl_fe_test_cmd_ok((fe), (cmd)); return 0; } while (0)
+#define RTL_FE_TEST_ERR_RETURN(fe, cmd, stage, err) \
+	do { \
+		int __test_err = (err); \
+		rtl_fe_test_err((fe), (cmd), (stage), __test_err); \
+		return __test_err; \
+	} while (0)
+#define RTL_FE_TEST_FINISH(fe, cmd, stage, ret) \
+	do { \
+		int __test_ret = (ret); \
+		if (__test_ret) \
+			rtl_fe_test_err((fe), (cmd), (stage), __test_ret); \
+		else \
+			rtl_fe_test_cmd_ok((fe), (cmd)); \
+	} while (0)
+#else
+#define RTL_FE_TEST_FAIL(fe, point, err) (0)
+#define RTL_FE_TEST_CB_DECL(cmd, stage)
+#define RTL_FE_TEST_CB_ENTER(fe, cls, cmd) do { } while (0)
+#define RTL_FE_TEST_CB_ENTER_CLS(fe, cond, cls, cmd) do { } while (0)
+#define RTL_FE_TEST_CB_ENTER_OTHER(fe, cmd) do { } while (0)
+#define RTL_FE_TEST_STAGE(stage, value) do { } while (0)
+#define RTL_FE_TEST_OK_RETURN(fe, cmd) return 0
+#define RTL_FE_TEST_ERR_RETURN(fe, cmd, stage, err) do { return (err); } while (0)
+#define RTL_FE_TEST_FINISH(fe, cmd, stage, ret) do { } while (0)
+
+static inline void rtl_fe_test_state_init(struct rtl_fe *fe) { }
+static inline void rtl_fe_test_global_init(void) { }
+static inline void rtl_fe_test_global_exit(void) { }
+static inline void rtl_fe_test_debugfs_init(struct rtl_fe *fe) { }
+#endif
+
+#endif /* RTL9617C_FE_TEST_H */

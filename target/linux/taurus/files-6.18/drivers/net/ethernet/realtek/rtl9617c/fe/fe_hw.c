@@ -1217,6 +1217,9 @@ int rtl_fe_cls_clear_pair(struct rtl_fe *fe, unsigned int key_index)
 
 	if ((key_index & 1U) || key_index + 1 >= RTL_FE_CLS_KEY_ENTRIES)
 		return -EINVAL;
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_CLS_CLEAR_PAIR, -EIO);
+	if (ret)
+		return ret;
 
 	/* Disarm the active EVEN CAM word first before zeroing ODD and FIB rows. */
 	ret = rtl_fe_cls_key_write(fe, key_index, zero_key);

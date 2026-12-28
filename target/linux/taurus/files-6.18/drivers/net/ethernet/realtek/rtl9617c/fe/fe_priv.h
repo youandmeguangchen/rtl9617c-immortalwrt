@@ -18,6 +18,7 @@
 #include "rtl9617c_ind.h"
 #include "fe.h"
 #include "fe_hw.h"
+#include "fe_test.h"
 
 /*
  * Physical EIF rows: RTL9617C L3FE_GLB_EGRESS_L3_IF_TBL_ACCESS.addr[4:0].
@@ -375,6 +376,9 @@ struct rtl_fe {
 	struct rtl_fe_napt6 *napt6;
 	struct rtl_fe_tunnel *tunnel;
 	struct dentry *debugfs;
+#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
+	struct rtl_fe_test test;
+#endif
 	DECLARE_BITMAP(hashes, RTL_FE_HASH_ENTRIES);
 	DECLARE_BITMAP(counters, FE_INTERFACES);
 };

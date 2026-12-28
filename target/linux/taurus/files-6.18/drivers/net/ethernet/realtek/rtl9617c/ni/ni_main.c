@@ -19,6 +19,7 @@
 #include "ni.h"
 #include "ni_ext.h"
 #include "fe/fe.h"
+#include "fe/fe_test.h"
 
 #define L2TM_QM_EQ_INIT			(RTL_L2TM_QM_EQ1_EN | \
 					 FIELD_PREP(RTL_L2TM_QM_EQ1_PRVT, 29) | \
@@ -1180,7 +1181,9 @@ static int rtl_ni_probe(struct platform_device *pdev)
 
 	rtl_ni_mib_init(ni);
 	platform_set_drvdata(pdev, ni);
-	ret = rtl_ni_ports_register(ni);
+	ret = RTL_FE_TEST_FAIL(NULL, RTL_FE_TEST_PT_PROBE_PORTS, -ENOMEM);
+	if (!ret)
+		ret = rtl_ni_ports_register(ni);
 	if (ret) {
 		dev_err_probe(dev, ret, "rtl_ni_ports_register failed\n");
 		rtl_ni_mib_exit(ni);
@@ -1307,7 +1310,25 @@ static struct platform_driver rtl_ni_driver = {
 		.of_match_table = rtl_ni_of_match,
 	},
 };
-module_platform_driver(rtl_ni_driver);
+static int __init rtl_ni_driver_init(void)
+{
+	int ret;
+
+	rtl_fe_test_global_init();
+	ret = platform_driver_register(&rtl_ni_driver);
+	if (ret)
+		rtl_fe_test_global_exit();
+	return ret;
+}
+
+static void __exit rtl_ni_driver_exit(void)
+{
+	platform_driver_unregister(&rtl_ni_driver);
+	rtl_fe_test_global_exit();
+}
+
+module_init(rtl_ni_driver_init);
+module_exit(rtl_ni_driver_exit);
 
 MODULE_DESCRIPTION("Realtek RTL9617C network interface driver");
 MODULE_LICENSE("GPL");

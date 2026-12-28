@@ -392,6 +392,9 @@ static int rtl_fe_prepare(struct rtl_fe *fe)
 		fe->napt6_active = false;
 		return ret;
 	}
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_PREPARE, -EIO);
+	if (ret)
+		return ret;
 
 	{
 		u32 ippb = (fe->wifi_ippb_saved & ~63U) | FE_SOURCE_WIFI;
@@ -498,6 +501,9 @@ static int rtl_fe_restore(struct rtl_fe *fe)
 
 	if (!fe->prepared)
 		return 0;
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_RESTORE, -EIO);
+	if (ret)
+		return ret;
 
 	rtl_fe_rmw(fe, RTL_FE_CONTROL, FE_CONTROL_ENABLE, 0);
 	rtl_fe_write(fe, RTL_FE_HS_CACHE_MISC, 0);
@@ -2744,6 +2750,9 @@ int rtl_fe_delete(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 	int ret;
 
 	WRITE_ONCE(flow->deleting, true);
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_DELETE_ENTRY, -EIO);
+	if (ret)
+		goto retry;
 	if (flow->published) {
 		/*
 		 * Zero the DDR hash CRC first so a cache miss can never reload
@@ -2752,7 +2761,11 @@ int rtl_fe_delete(struct rtl_fe *fe, struct rtl_fe_flow *flow)
 		 */
 		((__le32 *)fe->memory)[flow->hash_index] = 0;
 		dma_wmb();
-		ret = rtl_fe_cache_command(fe, flow->hash_index, flow->crc16, 1);
+		ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_DELETE_CACHE,
+				       -EIO);
+		if (!ret)
+			ret = rtl_fe_cache_command(fe, flow->hash_index,
+						   flow->crc16, 1);
 		if (ret)
 			goto retry;
 	}
@@ -2864,6 +2877,9 @@ static void rtl_fe_cleanup_work(struct work_struct *work)
 
 	mutex_lock(&fe->lock);
 	error = rtl_fe_mcast_retry_unbound(fe);
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_CLEANUP_WORK, -EIO);
+	if (ret && !error)
+		error = ret;
 	list_for_each_entry_safe(flow, next, &fe->retries, retry) {
 		ret = rtl_fe_delete(fe, flow);
 		if (ret)
@@ -3326,6 +3342,11 @@ static int rtl_fe_install_tunnel_cls(struct rtl_fe *fe,
 				     const struct rtl_fe_tunnel_binding *b)
 {
 	bool ipv6 = data->tunnel_af == AF_INET6;
+	int ret;
+
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_TUNNEL_CLS_WRITE, -EIO);
+	if (ret)
+		return ret;
 
 	switch (data->tunnel_type) {
 	case RTL_FE_DUAL_TYPE_IP4INIP6:
@@ -3821,9 +3842,12 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 	struct net_device *out_dev = NULL;
 	struct rtl_fe_flow *flow;
 	int ret;
+	RTL_FE_TEST_CB_DECL(tcmd, tstage);
 
+	RTL_FE_TEST_CB_ENTER_CLS(fe, type == TC_SETUP_CLSFLOWER, cls, tcmd);
+	RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_CB_TYPE);
 	if (type != TC_SETUP_CLSFLOWER || cls->common.chain_index)
-		return -EOPNOTSUPP;
+		RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -EOPNOTSUPP);
 
 	/* Filter non-matching ports and run lockless fast paths before taking
 	 * fe->lock: nf_flow_table broadcasts every tuple command across all
@@ -3833,19 +3857,32 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 		struct flow_rule *rule = flow_cls_offload_flow_rule(cls);
 		struct flow_match_meta meta;
 
-		if (READ_ONCE(port->retired))
-			return -ENODEV;
-		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
-			return -EOPNOTSUPP;
+		if (READ_ONCE(port->retired)) {
+			RTL_FE_TEST_STAGE(tstage,
+					  RTL_FE_TEST_STAGE_CB_PORT_RETIRED);
+			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -ENODEV);
+		}
+		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+			RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_CB_NO_META);
+			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -EOPNOTSUPP);
+		}
 		flow_rule_match_meta(rule, &meta);
-		if (meta.key->ingress_ifindex != port->netdev->ifindex)
-			return -EOPNOTSUPP;
-		if (!READ_ONCE(fe->enabled))
-			return -EAGAIN;
+		if (meta.key->ingress_ifindex != port->netdev->ifindex) {
+			RTL_FE_TEST_STAGE(tstage,
+					  RTL_FE_TEST_STAGE_CB_PORT_MISMATCH);
+			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -EOPNOTSUPP);
+		}
+		if (!READ_ONCE(fe->enabled)) {
+			RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_CB_DISABLED);
+			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -EAGAIN);
+		}
 		memset(&data, 0, sizeof(data));
 		ret = rtl_fe_parse_prepare(port, cls, &data, &out_dev);
-		if (ret)
-			return ret;
+		if (ret) {
+			RTL_FE_TEST_STAGE(tstage,
+					  RTL_FE_TEST_STAGE_PARSE_PREPARE);
+			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, ret);
+		}
 	} else if (cls->command == FLOW_CLS_STATS) {
 		unsigned long lastused = 0;
 		bool owned, fast = false;
@@ -3863,12 +3900,17 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 		}
 		rcu_read_unlock();
 		if (fast) {
+			RTL_FE_TEST_STAGE(tstage,
+					  RTL_FE_TEST_STAGE_LOOKUP_FAST_STATS);
 			flow_stats_update(&cls->stats, 0, 0, 0, lastused,
 					  FLOW_ACTION_HW_STATS_DELAYED);
-			return 0;
+			RTL_FE_TEST_OK_RETURN(fe, tcmd);
 		}
-		if (!owned)
-			return -ENOENT;
+		if (!owned) {
+			RTL_FE_TEST_STAGE(tstage,
+					  RTL_FE_TEST_STAGE_STATS_LOOKUP);
+			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -ENOENT);
+		}
 	} else if (cls->command == FLOW_CLS_DESTROY) {
 		bool owned;
 
@@ -3877,10 +3919,14 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 					 rtl_fe_flow_params);
 		owned = flow && READ_ONCE(flow->input) == port;
 		rcu_read_unlock();
-		if (!owned)
-			return -ENOENT;
+		if (!owned) {
+			RTL_FE_TEST_STAGE(tstage,
+					  RTL_FE_TEST_STAGE_DESTROY_LOOKUP);
+			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -ENOENT);
+		}
 	} else {
-		return -EOPNOTSUPP;
+		RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_CB_UNSUPPORTED_CMD);
+		RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -EOPNOTSUPP);
 	}
 
 	mutex_lock(&fe->lock);
@@ -3894,34 +3940,47 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 		 * -EAGAIN (and Linux does not retry those until the next
 		 * refresh, leaving them software-only).
 		 */
+		RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_PARSE_FINISH);
 		ret = rtl_fe_parse_finish(port, &data, out_dev);
 		if (!ret) {
 			data.binding = binding;
+			RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_INSTALL);
 			ret = rtl_fe_install(port, &data, cls->cookie, NULL);
 		}
 		break;
 	case FLOW_CLS_DESTROY:
 		flow = rtl_fe_flow_find(fe, cls->cookie);
-		if (!flow || flow->input != port)
+		if (!flow || flow->input != port) {
+			RTL_FE_TEST_STAGE(tstage,
+					  RTL_FE_TEST_STAGE_DESTROY_LOOKUP);
 			ret = -ENOENT;
-		else if (flow->deleting)
+		} else if (flow->deleting) {
+			RTL_FE_TEST_STAGE(tstage,
+					  RTL_FE_TEST_STAGE_DESTROY_DELETING);
 			ret = -EAGAIN;
-		else if (READ_ONCE(flow->owner_cookie) != cls->cookie)
+		} else if (READ_ONCE(flow->owner_cookie) != cls->cookie) {
 			/*
 			 * This cookie was superseded by a refresh re-add
 			 * under a new cookie; do not destroy the live rule.
 			 */
+			RTL_FE_TEST_STAGE(tstage,
+					  RTL_FE_TEST_STAGE_DESTROY_OWNER);
 			ret = -ENOENT;
-		else
+		} else {
+			RTL_FE_TEST_STAGE(tstage,
+					  RTL_FE_TEST_STAGE_DESTROY_DELETE);
 			ret = rtl_fe_delete(fe, flow);
+		}
 		rtl_fe_collect_ports(fe);
 		break;
 	case FLOW_CLS_STATS:
+		RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_STATS_READ);
 		flow = rtl_fe_flow_find(fe, cls->cookie);
 		ret = flow && flow->input == port && !flow->deleting ?
 		       rtl_fe_stats(fe, flow, cls) : -ENOENT;
 		break;
 	default:
+		RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_CB_UNSUPPORTED_CMD);
 		ret = -EOPNOTSUPP;
 		break;
 	}
@@ -3929,6 +3988,7 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 	    ret != -EAGAIN)
 		fe->misses++;
 	mutex_unlock(&fe->lock);
+	RTL_FE_TEST_FINISH(fe, tcmd, tstage, ret);
 	return ret;
 }
 
@@ -4356,6 +4416,12 @@ static int rtl_fe_disable_locked(struct rtl_fe *fe)
 			rtl_fe_collect_ports(fe);
 			return ret;
 		}
+		ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_DISABLE, -EIO);
+		if (ret) {
+			mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
+			rtl_fe_collect_ports(fe);
+			return ret;
+		}
 		err = rtl_fe_cls_port_pol3_clear_locked(fe);
 		if (err && !ret)
 			ret = err;
@@ -4642,6 +4708,34 @@ void rtl_fe_stop(struct rtl_fe *fe)
 	if (ret)
 		dev_err(fe->dev, "failed to stop flow engine: %d\n", ret);
 }
+
+#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
+int rtl_fe_test_disable(struct rtl_fe *fe)
+{
+	int ret;
+
+	if (!fe)
+		return -ENODEV;
+	mutex_lock(&fe->lock);
+	ret = rtl_fe_disable_locked(fe);
+	fe->error = ret;
+	mutex_unlock(&fe->lock);
+	return ret;
+}
+
+int rtl_fe_test_enable(struct rtl_fe *fe)
+{
+	int ret;
+
+	if (!fe)
+		return -ENODEV;
+	mutex_lock(&fe->lock);
+	ret = rtl_fe_enable_locked(fe);
+	fe->error = ret;
+	mutex_unlock(&fe->lock);
+	return ret;
+}
+#endif
 
 int rtl_fe_napt6_reload(struct rtl_fe *fe)
 {
@@ -5145,6 +5239,7 @@ static void rtl_fe_debugfs_init(struct rtl_fe *fe)
 	rtl_fe_tunnel_debugfs_init(fe);
 	rtl_fe_napt6_debugfs_init(fe);
 	rtl_fe_cls_debugfs_init(fe);
+	rtl_fe_test_debugfs_init(fe);
 }
 
 static int rtl_fe_netdev_event(struct notifier_block *nb, unsigned long event,
@@ -5279,6 +5374,7 @@ struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 	fe->axi = axi;
 	fe->lan_deepq = lan_deepq;
 	fe->te = te;
+	rtl_fe_test_state_init(fe);
 	mutex_init(&fe->lock);
 	mutex_init(&fe->age_lock);
 	mutex_init(&fe->acct_lock);
@@ -5303,6 +5399,9 @@ struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 		ret = -ENOMEM;
 		goto free_fe;
 	}
+	ret = RTL_FE_TEST_FAIL(NULL, RTL_FE_TEST_PT_CREATE_SAVED, -ENOMEM);
+	if (ret)
+		goto free_saved;
 	fe->slot_flows = kvcalloc(RTL_FE_HASH_ENTRIES, sizeof(*fe->slot_flows),
 				  GFP_KERNEL);
 	fe->age_row_mask = kvcalloc(RTL_FE_AGE_ROWS, sizeof(*fe->age_row_mask),
@@ -5317,6 +5416,9 @@ struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 	ret = rhashtable_init(&fe->cookies, &rtl_fe_flow_params);
 	if (ret)
 		goto free_saved;
+	ret = RTL_FE_TEST_FAIL(NULL, RTL_FE_TEST_PT_CREATE_HASH, -ENOMEM);
+	if (ret)
+		goto destroy_hash;
 
 	fe->memory = dma_alloc_coherent(dev, RTL_FE_MEMORY_BYTES, &fe->dma,
 					GFP_KERNEL);
@@ -5352,12 +5454,19 @@ struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 	if (ret)
 		dev_warn(dev, "L3 CLS TCAM manager unavailable: %d\n", ret);
 
+	ret = RTL_FE_TEST_FAIL(NULL, RTL_FE_TEST_PT_CREATE_DMA, -ENOMEM);
+	if (ret)
+		goto exit_subsystems;
+
 	fe->bridge = rtl_fe_bridge_start(fe);
 	if (IS_ERR(fe->bridge)) {
 		ret = PTR_ERR(fe->bridge);
 		fe->bridge = NULL;
 		goto exit_subsystems;
 	}
+	ret = RTL_FE_TEST_FAIL(NULL, RTL_FE_TEST_PT_CREATE_BRIDGE, -ENOMEM);
+	if (ret)
+		goto stop_mcast_l3;
 
 	fe->mcast_l3 = rtl_fe_mcast_l3_start(fe);
 	if (IS_ERR(fe->mcast_l3)) {
@@ -5370,8 +5479,18 @@ struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 	ret = register_netdevice_notifier(&fe->netdev_nb);
 	if (ret)
 		goto stop_mcast_l3;
+	ret = RTL_FE_TEST_FAIL(NULL,
+			       RTL_FE_TEST_PT_CREATE_NETDEV_NOTIFIER,
+			       -ENOMEM);
+	if (ret)
+		goto unregister_netdev;
 
 	fe->neigh_nb.notifier_call = rtl_fe_neigh_event;
+	ret = RTL_FE_TEST_FAIL(NULL,
+			       RTL_FE_TEST_PT_CREATE_NETEVENT_NOTIFIER,
+			       -ENOMEM);
+	if (ret)
+		goto unregister_netdev;
 	ret = register_netevent_notifier(&fe->neigh_nb);
 	if (ret)
 		goto unregister_netdev;

@@ -1622,8 +1622,14 @@ int rtl_fe_tunnel_release(struct rtl_fe *fe, unsigned int control,
 	/* Control first: zeroing it stops the hardware from interpreting the
 	 * Content bytes with the old profile (RE-7 §7.3).
 	 */
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_TUNNEL_CONTROL_FREE, -EIO);
+	if (ret)
+		return ret;
 	ret = rtl_fe_dual_control_free(fe, control);
 	if (ret && ret != -ENOENT)
+		return ret;
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_TUNNEL_CONTENT_FREE, -EIO);
+	if (ret)
 		return ret;
 	ret = rtl_fe_dual_content_free(fe, content);
 	if (ret && ret != -ENOENT)
@@ -1771,6 +1777,10 @@ static int rtl_fe_tunnel_rollback_session(struct rtl_fe *fe, unsigned int i)
 		 * retry can resume without touching another flow's slot.
 		 */
 		if (flags & RTL_FE_TUNNEL_RB_CONTROL) {
+			ret = RTL_FE_TEST_FAIL(
+				fe, RTL_FE_TEST_PT_TUNNEL_CONTROL_FREE, -EIO);
+			if (ret)
+				return ret;
 			ret = rtl_fe_dual_control_release(fe, i, true);
 			if (ret && ret != -ENOENT)
 				return ret;
@@ -1779,6 +1789,10 @@ static int rtl_fe_tunnel_rollback_session(struct rtl_fe *fe, unsigned int i)
 			continue;
 		}
 		if (flags & RTL_FE_TUNNEL_RB_CONTENT) {
+			ret = RTL_FE_TEST_FAIL(
+				fe, RTL_FE_TEST_PT_TUNNEL_CONTENT_FREE, -EIO);
+			if (ret)
+				return ret;
 			ret = rtl_fe_dual_content_release(fe, i, true);
 			if (ret && ret != -ENOENT)
 				return ret;
@@ -1787,6 +1801,10 @@ static int rtl_fe_tunnel_rollback_session(struct rtl_fe *fe, unsigned int i)
 			continue;
 		}
 		if (flags & RTL_FE_TUNNEL_RB_CONTENT2) {
+			ret = RTL_FE_TEST_FAIL(
+				fe, RTL_FE_TEST_PT_TUNNEL_CONTENT2_FREE, -EIO);
+			if (ret)
+				return ret;
 			ret = rtl_fe_dual_content_release(fe, i + 1, true);
 			if (ret && ret != -ENOENT)
 				return ret;
@@ -1795,6 +1813,10 @@ static int rtl_fe_tunnel_rollback_session(struct rtl_fe *fe, unsigned int i)
 			continue;
 		}
 		if (flags & RTL_FE_TUNNEL_RB_EIF) {
+			ret = RTL_FE_TEST_FAIL(
+				fe, RTL_FE_TEST_PT_TUNNEL_EIF_FREE, -EIO);
+			if (ret)
+				return ret;
 			ret = rtl_fe_eif_free(fe, RTL_FE_DUAL_HASH_EIF_BASE + i);
 			if (ret && ret != -ENOENT)
 				return ret;
@@ -1988,8 +2010,10 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 	memcpy(t->sessions[i].dst, key->dst, addr_len);
 	mutex_unlock(&t->lock);
 
-	ret = rtl_fe_eif_alloc(fe, RTL_FE_DUAL_HASH_EIF_BASE + i,
-			       key->param_hash, &phys);
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_TUNNEL_EIF_ALLOC, -ENOMEM);
+	if (!ret)
+		ret = rtl_fe_eif_alloc(fe, RTL_FE_DUAL_HASH_EIF_BASE + i,
+				       key->param_hash, &phys);
 	if (ret)
 		goto err_unreserve;
 	if (phys != RTL_FE_EIF_ALIAS_BASE + i) {
@@ -1999,16 +2023,28 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 
 	control_dirty = true;
 	ret = rtl_fe_dual_control_write(fe, i, control_words);
+	if (!ret)
+		ret = RTL_FE_TEST_FAIL(fe,
+				       RTL_FE_TEST_PT_TUNNEL_CONTROL_WRITE,
+				       -EIO);
 	if (ret)
 		goto err_rollback;
 
 	content_dirty = true;
 	ret = rtl_fe_dual_content_write(fe, i, content_words);
+	if (!ret)
+		ret = RTL_FE_TEST_FAIL(fe,
+				       RTL_FE_TEST_PT_TUNNEL_CONTENT_WRITE,
+				       -EIO);
 	if (ret)
 		goto err_rollback;
 	if (two_slots) {
 		content2_dirty = true;
 		ret = rtl_fe_dual_content_write(fe, i + 1, content_words2);
+		if (!ret)
+			ret = RTL_FE_TEST_FAIL(
+				fe, RTL_FE_TEST_PT_TUNNEL_CONTENT2_WRITE,
+				-EIO);
 		if (ret)
 			goto err_rollback;
 	}
@@ -2072,11 +2108,15 @@ err_unreserve:
 int rtl_fe_tunnel_flow_mark_cls(struct rtl_fe *fe, unsigned int dual_index)
 {
 	struct rtl_fe_tunnel *t;
+	int ret;
 
 	if (!fe || !fe->tunnel)
 		return -ENODEV;
 	if (dual_index >= RTL_FE_DUAL_CONTROL_ENTRIES)
 		return -EINVAL;
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_TUNNEL_CLS_MARK, -EIO);
+	if (ret)
+		return ret;
 
 	t = fe->tunnel;
 	mutex_lock(&t->lock);
@@ -2173,11 +2213,18 @@ int rtl_fe_tunnel_flow_put(struct rtl_fe *fe, unsigned int dual_index)
 	if (ret)
 		return ret;
 	if (two_slots && dual_index + 1 < RTL_FE_DUAL_CONTENT_ENTRIES) {
+		ret = RTL_FE_TEST_FAIL(
+			fe, RTL_FE_TEST_PT_TUNNEL_CONTENT2_FREE, -EIO);
+		if (ret)
+			return ret;
 		ret = rtl_fe_dual_content_free(fe, dual_index + 1);
 		if (ret && ret != -ENOENT)
 			return ret;
 	}
 
+	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_TUNNEL_EIF_FREE, -EIO);
+	if (ret)
+		return ret;
 	ret = rtl_fe_eif_free(fe, RTL_FE_DUAL_HASH_EIF_BASE + dual_index);
 	if (ret && ret != -ENOENT)
 		return ret;
