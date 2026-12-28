@@ -291,6 +291,35 @@ jobs:
         if [ -f feeds/rtl9617c/.gitmodules ]; then
           (cd feeds/rtl9617c && git submodule update --init --recursive)
         fi
+
+        # openwrt-fttr 仍包含 feeds/packages 的旧 Rust 封装；该提交的
+        # RUST_ARCH_DEPENDS 带 @!USE_RUST_TOOLCHAIN。启用预编译 Rust 工具链后
+        # 会让 openwrt-fttr / luci-app-fttr 被 make defconfig 静默剔除，最终在
+        # 镜像组装阶段报 no such package。改接主树 include/rust-package.mk，
+        # 并使用其配套的 RUST_PKG_DEPENDS。
+        for f in feeds/rtl9617c/openwrt-fttr/fttr/Makefile \
+                 "$GITHUB_WORKSPACE/fttr_core-feed/fttr/Makefile"; do
+          [ -f "$f" ] || continue
+          sed -i \
+            -e '/^PKG_BUILD_DEPENDS:=rust\/host$/d' \
+            -e 's#include $(TOPDIR)/feeds/packages/lang/rust/rust-package.mk#include $(TOPDIR)/include/rust-package.mk#' \
+            -e 's/RUST_ARCH_DEPENDS/RUST_PKG_DEPENDS/g' \
+            "$f"
+          grep -Fq 'include $(TOPDIR)/include/rust-package.mk' "$f" || {
+            echo "::error::FTTR Rust 封装修补失败: $f (rust-package.mk)"
+            exit 1
+          }
+          grep -Fq 'DEPENDS:=$(RUST_PKG_DEPENDS)' "$f" || {
+            echo "::error::FTTR Rust 封装修补失败: $f (RUST_PKG_DEPENDS)"
+            exit 1
+          }
+          if grep -Fq 'PKG_BUILD_DEPENDS:=rust/host' "$f"; then
+            echo "::error::FTTR Rust 封装修补失败: $f (仍依赖 rust/host)"
+            exit 1
+          fi
+          echo "✅ 已切换 FTTR 到主树 Rust 基础设施: $f"
+        done
+
         # 可选：应用 LuCI 首页温度与硬件熵源补丁（幂等，失败不中断）
         if [ -x feeds/rtl9617c/apply-luci-patches.sh ]; then
           ./feeds/rtl9617c/apply-luci-patches.sh || true
@@ -386,6 +415,8 @@ jobs:
         bash "$GITHUB_WORKSPACE/.github/scripts/apply-extra-packages.sh"
 
     - name: 强制目标平台与机型
+      env:
+        ADD_FTTR: ${{ github.event.inputs.rtl9617c_fttr || 'true' }}
       run: |
         cd openwrt
         # ponwrt 自带的 configs/an7581.config 是「多机型一起编」的，这里按输入的
@@ -599,6 +630,21 @@ jobs:
           fi
 
           echo "✅ MULTI_PROFILE=y / PER_DEVICE_ROOTFS=y / (B) 命中 ${PROFILE} —— DEVICE_PACKAGES 会合进 rootfs"
+
+          if [ "${ADD_FTTR:-true}" = "true" ]; then
+            case "${PROFILE}" in
+              tianyi_tyfza1_2p5g|tianyi_tyfza1_4ge|tianyi_tyfza1_2p5g_asic|tianyi_tyfza1_4ge_asic)
+                for p in openwrt-fttr luci-app-fttr; do
+                  if ! grep -Eq "^CONFIG_PACKAGE_${p}=[ym]$" .config; then
+                    echo "::error::defconfig 后 FTTR 包未生效: $p（Rust 依赖可能仍不满足）"
+                    grep -E "^(# )?CONFIG_(PACKAGE_${p}|MODULE_DEFAULT_${p})" .config || true
+                    exit 1
+                  fi
+                done
+                echo "✅ FTTR 包已在 defconfig 中启用: openwrt-fttr / luci-app-fttr"
+                ;;
+            esac
+          fi
         else
           echo "✅ 多机型模式（all）：MULTI_PROFILE=y"
         fi
