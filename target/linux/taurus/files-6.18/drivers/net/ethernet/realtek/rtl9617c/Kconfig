@@ -28,7 +28,7 @@ config RTL9617C_FE
 
 config RTL9617C_TEST_FAILPOINTS
 	bool "Test-only FE failpoints and error classification"
-	depends on RTL9617C_FE && DEBUG_FS
+	depends on RTL9617C_FE && DEBUG_FS && FAULT_INJECTION
 	default n
 	help
 	  Test-only debugfs failpoints, synthetic trigger commands and
