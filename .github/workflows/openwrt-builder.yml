@@ -303,8 +303,20 @@ jobs:
         if [ -d feeds/rtl9617c ]; then
           ./scripts/feeds install -a -f -p rtl9617c
           # feeds install -a skips packages in nested feed subdirs (openwrt-fttr/fttr)
-          ./scripts/feeds install -f -p rtl9617c openwrt-fttr || true
           ./scripts/feeds install -f -p rtl9617c tyfza1-cane-fpga || true
+          # openwrt-fttr lives in openwrt-fttr/fttr/Makefile (nested) and is not in the
+          # feed index: the package must be a directory containing a top-level Makefile.
+          mkdir -p package/feeds/rtl9617c
+          for d in fttr fttr-omci-agent tyfza1-cane-fpga h3c-fmcs fiberhome-fsl; do
+            [ -f "feeds/rtl9617c/openwrt-fttr/$d/Makefile" ] && {
+              rm -rf "package/feeds/rtl9617c/$d"
+              cp -a "feeds/rtl9617c/openwrt-fttr/$d" "package/feeds/rtl9617c/$d"
+            }
+          done
+          # luci-app-fttr comes from the submodule root; make it visible too if missing
+          if [ ! -d package/feeds/rtl9617c/luci-app-fttr ]; then
+            ./scripts/feeds install -f -p rtl9617c luci-app-fttr || true
+          fi
         fi
 
     - name: Load custom configuration
