@@ -1462,13 +1462,13 @@ int rtl_fe_cls_init(struct rtl_fe *fe)
 	return 0;
 }
 
-void rtl_fe_cls_exit(struct rtl_fe *fe)
+int rtl_fe_cls_exit(struct rtl_fe *fe)
 {
 	struct rtl_fe_cls_state *st = fe->cls;
 	int ret;
 
 	if (!st)
-		return;
+		return 0;
 	ret = cls_cmd_flush(fe, "all");
 	if (!ret)
 		ret = rtl_fe_cls_port_pol3_clear_locked(fe);
@@ -1478,11 +1478,12 @@ void rtl_fe_cls_exit(struct rtl_fe *fe)
 		 * freeing ownership and leaving invisible hardware entries.
 		 */
 		dev_warn(fe->dev, "cls exit cleanup failed: %d\n", ret);
-		return;
+		return ret;
 	}
 	fe->cls = NULL;
 	mutex_destroy(&st->lock);
 	kfree(st);
+	return 0;
 }
 
 void rtl_fe_cls_debugfs_init(struct rtl_fe *fe)

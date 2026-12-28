@@ -1187,7 +1187,15 @@ static int rtl_ni_probe(struct platform_device *pdev)
 		rtl_ni_ptp_cleanup();
 		rtl_te_flow_debugfs_exit(&ni->te);
 		rtl_te_flow_set_sync(&ni->te, NULL, NULL);
-		rtl_fe_destroy(ni->fe);
+		{
+			int fe_ret = rtl_fe_destroy(ni->fe);
+
+			ni->fe = NULL;
+			if (fe_ret)
+				dev_warn(dev,
+					 "FE teardown deferred during probe rollback: %d; state intentionally retained\n",
+					 fe_ret);
+		}
 		rtl_te_flow_exit(ni);
 		return ret;
 	}
@@ -1271,7 +1279,15 @@ static void rtl_ni_remove(struct platform_device *pdev)
 	mutex_unlock(&ni->lock);
 	rtl_te_flow_debugfs_exit(&ni->te);
 	rtl_te_flow_set_sync(&ni->te, NULL, NULL);
-	rtl_fe_destroy(ni->fe);
+	{
+		int fe_ret = rtl_fe_destroy(ni->fe);
+
+		ni->fe = NULL;
+		if (fe_ret)
+			dev_warn(&pdev->dev,
+				 "FE teardown deferred: %d; state intentionally retained until reboot\n",
+				 fe_ret);
+	}
 	rtl_te_flow_exit(ni);
 	rtl_ne_ind_destroy(&ni->ind);
 }

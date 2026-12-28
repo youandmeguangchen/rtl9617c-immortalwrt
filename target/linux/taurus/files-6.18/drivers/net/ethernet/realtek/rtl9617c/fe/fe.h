@@ -16,7 +16,13 @@ struct rtl_te_flow;
 struct rtl_fe *rtl_fe_create(struct device *dev, struct regmap *regs,
 			     struct rtl_ne_ind *ind, void __iomem *axi,
 			     bool lan_deepq, struct rtl_te_flow *te);
-void rtl_fe_destroy(struct rtl_fe *fe);
+/*
+ * Returns 0 when FE resources were fully released. A non-zero return means
+ * teardown was deferred: the FE allocation is intentionally leaked to keep
+ * hardware/DMA references valid, and the caller must clear its pointer and
+ * never access the FE object again.
+ */
+int rtl_fe_destroy(struct rtl_fe *fe);
 int rtl_fe_add_port(struct rtl_fe *fe, struct net_device *netdev,
 		    unsigned int source, unsigned int destination,
 		    unsigned int llid);
@@ -47,8 +53,9 @@ static inline struct rtl_fe *rtl_fe_create(struct device *dev,
 	return NULL;
 }
 
-static inline void rtl_fe_destroy(struct rtl_fe *fe)
+static inline int rtl_fe_destroy(struct rtl_fe *fe)
 {
+	return 0;
 }
 
 static inline int rtl_fe_add_port(struct rtl_fe *fe, struct net_device *netdev,

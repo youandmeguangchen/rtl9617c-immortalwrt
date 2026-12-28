@@ -250,6 +250,8 @@ struct rtl_fe_tunnel_session {
 	unsigned int cls_index;
 	bool cls_active;
 	bool cls_teardown;
+	bool rollback_pending;
+	u8 rollback_flags;
 	u32 param_hash;
 	u8 src[RTL_FE_DUAL_DSLITE_ADDR_LEN];
 	u8 dst[RTL_FE_DUAL_DSLITE_ADDR_LEN];
@@ -381,6 +383,8 @@ int rtl_fe_tunnel_flow_cls_info(struct rtl_fe *fe, unsigned int dual_index,
 				unsigned int *cls_index);
 void rtl_fe_tunnel_flow_cls_cleared(struct rtl_fe *fe, unsigned int dual_index);
 int rtl_fe_tunnel_flow_put(struct rtl_fe *fe, unsigned int dual_index);
+bool rtl_fe_tunnel_has_pending(struct rtl_fe *fe);
+int rtl_fe_tunnel_cleanup_pending(struct rtl_fe *fe);
 
 /* True when the opt-in flow-key/TUNNEL_ENCAP/DECAP parser is enabled. */
 bool rtl_fe_tunnel_flow_enabled(void);

@@ -53,6 +53,11 @@ static bool rtl_fe_dual_clear_on_free = true;
 #define RTL_FE_DUAL_CLEAR_FILL_FMR	0xffffffffU
 #define RTL_FE_DUAL_CLEAR_FILL_ZERO	0U
 
+#define RTL_FE_TUNNEL_RB_CONTROL	BIT(0)
+#define RTL_FE_TUNNEL_RB_CONTENT	BIT(1)
+#define RTL_FE_TUNNEL_RB_CONTENT2	BIT(2)
+#define RTL_FE_TUNNEL_RB_EIF		BIT(3)
+
 #define RTL_FE_DUAL_HEX_ALPHA_BASE	10
 #define RTL_FE_DUAL_HEX_PER_BYTE	2
 #define RTL_FE_DUAL_HEX_PER_WORD	8
@@ -1699,6 +1704,158 @@ static bool rtl_fe_tunnel_session_match(const struct rtl_fe_tunnel_session *s,
 	return s->param_hash == key->param_hash;
 }
 
+static void rtl_fe_tunnel_clear_session_reservations_locked(
+	struct rtl_fe *fe, unsigned int i)
+{
+	struct rtl_fe_tunnel *t = fe->tunnel;
+	struct rtl_fe_tunnel_session *s = &t->sessions[i];
+
+	if (test_bit(i, t->control) &&
+	    t->control_slot[i].owner == RTL_FE_DUAL_OWNER_FLOW) {
+		__clear_bit(i, t->control);
+		t->control_slot[i].owner = RTL_FE_DUAL_OWNER_NONE;
+		t->control_slot[i].type = RTL_FE_DUAL_TYPE_NONE;
+	}
+	if (test_bit(i, t->content) &&
+	    t->content_slot[i].owner == RTL_FE_DUAL_OWNER_FLOW) {
+		__clear_bit(i, t->content);
+		t->content_slot[i].owner = RTL_FE_DUAL_OWNER_NONE;
+		t->content_slot[i].type = RTL_FE_DUAL_TYPE_NONE;
+	}
+	if (s->two_slot_content && i + 1 < RTL_FE_DUAL_CONTENT_ENTRIES &&
+	    test_bit(i + 1, t->content) &&
+	    t->content_slot[i + 1].owner == RTL_FE_DUAL_OWNER_FLOW) {
+		__clear_bit(i + 1, t->content);
+		t->content_slot[i + 1].owner = RTL_FE_DUAL_OWNER_NONE;
+		t->content_slot[i + 1].type = RTL_FE_DUAL_TYPE_NONE;
+	}
+	if (s->decap && s->cls_profile < RTL_FE_DUAL_CLS_PROFILES) {
+		unsigned int cls_slot =
+			(s->cls_index % RTL_FE_CLS_KEY_PROFILE_ENTRIES) / 2;
+
+		if (cls_slot < RTL_FE_DUAL_CLS_PAIR_SLOTS)
+			__clear_bit(cls_slot, t->cls_pairs[s->cls_profile]);
+	}
+	memset(s, 0, sizeof(*s));
+}
+
+static void rtl_fe_tunnel_clear_rollback_flag(struct rtl_fe_tunnel *t,
+					      unsigned int i, u8 flag)
+{
+	mutex_lock(&t->lock);
+	t->sessions[i].rollback_flags &= ~flag;
+	mutex_unlock(&t->lock);
+}
+
+static int rtl_fe_tunnel_rollback_session(struct rtl_fe *fe, unsigned int i)
+{
+	struct rtl_fe_tunnel *t = fe->tunnel;
+	struct rtl_fe_tunnel_session *s = &t->sessions[i];
+	u8 flags;
+	int ret;
+
+	for (;;) {
+		mutex_lock(&t->lock);
+		if (!s->rollback_pending) {
+			mutex_unlock(&t->lock);
+			return 0;
+		}
+		flags = s->rollback_flags;
+		mutex_unlock(&t->lock);
+		if (!flags)
+			break;
+
+		/*
+		 * Mandatory teardown order: Control, Content, second Content,
+		 * then EIF.  Keep ownership on failure so the next cleanup
+		 * retry can resume without touching another flow's slot.
+		 */
+		if (flags & RTL_FE_TUNNEL_RB_CONTROL) {
+			ret = rtl_fe_dual_control_release(fe, i, true);
+			if (ret && ret != -ENOENT)
+				return ret;
+			rtl_fe_tunnel_clear_rollback_flag(t, i,
+							 RTL_FE_TUNNEL_RB_CONTROL);
+			continue;
+		}
+		if (flags & RTL_FE_TUNNEL_RB_CONTENT) {
+			ret = rtl_fe_dual_content_release(fe, i, true);
+			if (ret && ret != -ENOENT)
+				return ret;
+			rtl_fe_tunnel_clear_rollback_flag(t, i,
+							 RTL_FE_TUNNEL_RB_CONTENT);
+			continue;
+		}
+		if (flags & RTL_FE_TUNNEL_RB_CONTENT2) {
+			ret = rtl_fe_dual_content_release(fe, i + 1, true);
+			if (ret && ret != -ENOENT)
+				return ret;
+			rtl_fe_tunnel_clear_rollback_flag(t, i,
+							 RTL_FE_TUNNEL_RB_CONTENT2);
+			continue;
+		}
+		if (flags & RTL_FE_TUNNEL_RB_EIF) {
+			ret = rtl_fe_eif_free(fe, RTL_FE_DUAL_HASH_EIF_BASE + i);
+			if (ret && ret != -ENOENT)
+				return ret;
+			rtl_fe_tunnel_clear_rollback_flag(t, i,
+							 RTL_FE_TUNNEL_RB_EIF);
+			continue;
+		}
+		return -EINVAL;
+	}
+
+	mutex_lock(&t->lock);
+	if (s->rollback_pending)
+		rtl_fe_tunnel_clear_session_reservations_locked(fe, i);
+	mutex_unlock(&t->lock);
+	return 0;
+}
+
+bool rtl_fe_tunnel_has_pending(struct rtl_fe *fe)
+{
+	struct rtl_fe_tunnel *t;
+	unsigned int i;
+	bool pending = false;
+
+	if (!fe || !fe->tunnel)
+		return false;
+	t = fe->tunnel;
+	mutex_lock(&t->lock);
+	for (i = 0; i < RTL_FE_DUAL_CONTROL_ENTRIES; i++) {
+		if (t->sessions[i].rollback_pending) {
+			pending = true;
+			break;
+		}
+	}
+	mutex_unlock(&t->lock);
+	return pending;
+}
+
+int rtl_fe_tunnel_cleanup_pending(struct rtl_fe *fe)
+{
+	struct rtl_fe_tunnel *t;
+	unsigned int i;
+	int ret = 0, err;
+
+	if (!fe || !fe->tunnel)
+		return 0;
+	t = fe->tunnel;
+	for (i = 0; i < RTL_FE_DUAL_CONTROL_ENTRIES; i++) {
+		bool pending;
+
+		mutex_lock(&t->lock);
+		pending = t->sessions[i].rollback_pending;
+		mutex_unlock(&t->lock);
+		if (!pending)
+			continue;
+		err = rtl_fe_tunnel_rollback_session(fe, i);
+		if (err && !ret)
+			ret = err;
+	}
+	return ret;
+}
+
 int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 			   const struct rtl_fe_tunnel_key *key,
 			   u16 busy_phys_mask,
@@ -1712,6 +1869,7 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 	bool content2_dirty = false;
 	bool two_slots = false;
 	unsigned int i, phys, cls_slot = 0, cls_index = 0;
+	struct rtl_fe_tunnel_session *s;
 	struct rtl_fe_tunnel *t;
 	size_t addr_len;
 	int ret;
@@ -1734,9 +1892,9 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 	/* Reuse an active paired session matching outer tunnel parameters. */
 	mutex_lock(&t->lock);
 	for (i = 0; i < RTL_FE_DUAL_CONTROL_ENTRIES; i++) {
-		struct rtl_fe_tunnel_session *s = &t->sessions[i];
+		s = &t->sessions[i];
 
-		if (s->cls_teardown)
+		if (s->cls_teardown || s->rollback_pending)
 			continue;
 		if (!rtl_fe_tunnel_session_match(s, key, addr_len))
 			continue;
@@ -1761,6 +1919,8 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 	 */
 	for (i = 0; i < RTL_FE_DUAL_CONTROL_ENTRIES; i++) {
 		if (busy_phys_mask & BIT(i))
+			continue;
+		if (t->sessions[i].rollback_pending)
 			continue;
 		if (rtl_fe_tunnel_phys_busy_locked(t, RTL_FE_EIF_ALIAS_BASE + i))
 			continue;
@@ -1821,6 +1981,8 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 	t->sessions[i].cls_index = cls_index;
 	t->sessions[i].cls_active = false;
 	t->sessions[i].cls_teardown = false;
+	t->sessions[i].rollback_pending = false;
+	t->sessions[i].rollback_flags = 0;
 	t->sessions[i].param_hash = key->param_hash;
 	memcpy(t->sessions[i].src, key->src, addr_len);
 	memcpy(t->sessions[i].dst, key->dst, addr_len);
@@ -1877,36 +2039,32 @@ int rtl_fe_tunnel_flow_get(struct rtl_fe *fe,
 	return 0;
 
 err_rollback:
-	if (control_dirty && !rtl_fe_dual_control_release(fe, i, true))
-		control_dirty = false;
-	if (content_dirty && !rtl_fe_dual_content_release(fe, i, true))
-		content_dirty = false;
-	if (content2_dirty &&
-	    !rtl_fe_dual_content_release(fe, i + 1, true))
-		content2_dirty = false;
+	mutex_lock(&t->lock);
+	s = &t->sessions[i];
+	s->rollback_pending = true;
+	if (control_dirty)
+		s->rollback_flags |= RTL_FE_TUNNEL_RB_CONTROL;
+	if (content_dirty)
+		s->rollback_flags |= RTL_FE_TUNNEL_RB_CONTENT;
+	if (content2_dirty)
+		s->rollback_flags |= RTL_FE_TUNNEL_RB_CONTENT2;
+	s->rollback_flags |= RTL_FE_TUNNEL_RB_EIF;
+	mutex_unlock(&t->lock);
+	rtl_fe_tunnel_rollback_session(fe, i);
+	return ret;
+
 err_free_eif:
-	rtl_fe_eif_free(fe, RTL_FE_DUAL_HASH_EIF_BASE + i);
+	mutex_lock(&t->lock);
+	s = &t->sessions[i];
+	s->rollback_pending = true;
+	s->rollback_flags = RTL_FE_TUNNEL_RB_EIF;
+	mutex_unlock(&t->lock);
+	rtl_fe_tunnel_rollback_session(fe, i);
+	return ret;
+
 err_unreserve:
 	mutex_lock(&t->lock);
-	if (!control_dirty && test_bit(i, t->control) &&
-	    t->control_slot[i].owner == RTL_FE_DUAL_OWNER_FLOW) {
-		__clear_bit(i, t->control);
-		t->control_slot[i].owner = RTL_FE_DUAL_OWNER_NONE;
-		t->control_slot[i].type = RTL_FE_DUAL_TYPE_NONE;
-	}
-	if (!content_dirty && test_bit(i, t->content)) {
-		__clear_bit(i, t->content);
-		t->content_slot[i].owner = RTL_FE_DUAL_OWNER_NONE;
-		t->content_slot[i].type = RTL_FE_DUAL_TYPE_NONE;
-	}
-	if (!content2_dirty && two_slots && test_bit(i + 1, t->content)) {
-		__clear_bit(i + 1, t->content);
-		t->content_slot[i + 1].owner = RTL_FE_DUAL_OWNER_NONE;
-		t->content_slot[i + 1].type = RTL_FE_DUAL_TYPE_NONE;
-	}
-	if (key->decap)
-		__clear_bit(cls_slot, t->cls_pairs[key->cls_profile]);
-	memset(&t->sessions[i], 0, sizeof(t->sessions[i]));
+	rtl_fe_tunnel_clear_session_reservations_locked(fe, i);
 	mutex_unlock(&t->lock);
 	return ret;
 }

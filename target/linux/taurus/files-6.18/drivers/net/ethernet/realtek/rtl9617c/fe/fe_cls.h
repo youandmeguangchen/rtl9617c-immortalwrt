@@ -24,7 +24,7 @@ struct rtl_fe;
 #define RTL_FE_CLS_PROFILES		2U
 
 int rtl_fe_cls_init(struct rtl_fe *fe);
-void rtl_fe_cls_exit(struct rtl_fe *fe);
+int rtl_fe_cls_exit(struct rtl_fe *fe);
 void rtl_fe_cls_debugfs_init(struct rtl_fe *fe);
 int rtl_fe_cls_port_pol3_sync_locked(struct rtl_fe *fe);
 int rtl_fe_cls_port_pol3_clear_locked(struct rtl_fe *fe);

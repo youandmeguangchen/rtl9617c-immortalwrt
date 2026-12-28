@@ -563,8 +563,10 @@ static int rtl_fe_restore(struct rtl_fe *fe)
 		rtl_fe_write(fe, RTL_NI_PORT_RX_CTRL(i), fe->lan_saved[i]);
 	rtl_fe_write(fe, RTL_NI_XGE_BYPASS_CFG, fe->xge_saved);
 	rtl_fe_read(fe, RTL_FE_HASH_BASE_LOW);
-	WRITE_ONCE(fe->prepared, false);
-	fe->napt6_active = false;
+	if (!ret) {
+		WRITE_ONCE(fe->prepared, false);
+		fe->napt6_active = false;
+	}
 	return ret;
 }
 
@@ -2858,7 +2860,7 @@ static void rtl_fe_cleanup_work(struct work_struct *work)
 	struct rtl_fe *fe = container_of(to_delayed_work(work), struct rtl_fe,
 					 cleanup_work);
 	struct rtl_fe_flow *flow, *next;
-	int ret, error;
+	int ret, error, tunnel_err;
 
 	mutex_lock(&fe->lock);
 	error = rtl_fe_mcast_retry_unbound(fe);
@@ -2868,8 +2870,23 @@ static void rtl_fe_cleanup_work(struct work_struct *work)
 			error = ret;
 		cond_resched();
 	}
-	if (error)
+	tunnel_err = rtl_fe_tunnel_cleanup_pending(fe);
+	if (tunnel_err && !error)
+		error = tunnel_err;
+	if (!error && !READ_ONCE(fe->enabled) && fe->prepared &&
+	    list_empty(&fe->flows) && list_empty(&fe->retries)) {
+		ret = rtl_fe_cls_port_pol3_clear_locked(fe);
+		if (!ret)
+			ret = rtl_fe_restore(fe);
+		if (ret)
+			error = ret;
+		else
+			fe->error = 0;
+	}
+	if (error) {
 		fe->error = error;
+		mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
+	}
 	rtl_fe_collect_ports(fe);
 	mutex_unlock(&fe->lock);
 	if (error)
@@ -3408,8 +3425,11 @@ static int rtl_fe_install_tunnel(struct rtl_fe *fe,
 	ret = rtl_fe_tunnel_flow_get(fe, &key,
 				     rtl_fe_tunnel_busy_phys_mask(fe),
 				     binding);
-	if (ret)
+	if (ret) {
+		if (rtl_fe_tunnel_has_pending(fe))
+			mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
 		return ret;
+	}
 
 	flow->tunnel_owned = true;
 	flow->dual_index = binding->dual_index;
@@ -4339,9 +4359,13 @@ static int rtl_fe_disable_locked(struct rtl_fe *fe)
 		err = rtl_fe_cls_port_pol3_clear_locked(fe);
 		if (err && !ret)
 			ret = err;
-		err = rtl_fe_restore(fe);
-		if (err && !ret)
-			ret = err;
+		if (!err) {
+			err = rtl_fe_restore(fe);
+			if (err && !ret)
+				ret = err;
+		}
+		if (ret)
+			mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
 	}
 	rtl_fe_collect_ports(fe);
 	return ret;
@@ -4360,7 +4384,17 @@ static int rtl_fe_enable_locked(struct rtl_fe *fe)
 	}
 	ret = rtl_fe_prepare(fe);
 	if (ret) {
-		rtl_fe_restore(fe);
+		int restore_ret = rtl_fe_restore(fe);
+
+		if (restore_ret) {
+			/*
+			 * prepared stays true on restore failure; make sure
+			 * cleanup_work retries the restore after the caller
+			 * returns the original prepare error.
+			 */
+			fe->error = restore_ret;
+			mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
+		}
 		return ret;
 	}
 	rtl_fe_cls_port_pol3_sync_locked(fe);
@@ -5353,7 +5387,22 @@ stop_mcast_l3:
 	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 exit_subsystems:
 	cancel_delayed_work_sync(&fe->cleanup_work);
-	rtl_fe_cls_exit(fe);
+	{
+		int cls_ret = rtl_fe_cls_exit(fe);
+
+		if (cls_ret) {
+			/*
+			 * Deliberate leak-for-safety: there is no caller-visible
+			 * fe pointer on this error path, so retain the allocation
+			 * rather than free memory the hardware may still
+			 * reference.  This mirrors deferred rtl_fe_destroy().
+			 */
+			dev_err(dev,
+				"L3 CLS cleanup failed during FE init rollback: %d; retaining FE state (intentional leak)\n",
+				cls_ret);
+			return ERR_PTR(ret);
+		}
+	}
 	rtl_fe_napt6_exit(fe);
 	rtl_fe_tunnel_exit(fe);
 	rtl_fe_mcast_exit(fe);
@@ -5369,7 +5418,7 @@ free_fe:
 	return ERR_PTR(ret);
 }
 
-void rtl_fe_destroy(struct rtl_fe *fe)
+int rtl_fe_destroy(struct rtl_fe *fe)
 {
 	struct rtl_fe_wifi_peer *peer, *peer_next;
 	struct rtl_fe_dest_mac *dm, *dm_next;
@@ -5378,7 +5427,7 @@ void rtl_fe_destroy(struct rtl_fe *fe)
 	unsigned int i;
 
 	if (!fe)
-		return;
+		return 0;
 
 	debugfs_remove_recursive(fe->debugfs);
 	unregister_netdevice_notifier(&fe->netdev_nb);
@@ -5387,15 +5436,55 @@ void rtl_fe_destroy(struct rtl_fe *fe)
 	rtl_fe_bridge_stop(fe->bridge);
 	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 	cancel_delayed_work_sync(&fe->cleanup_work);
+	{
+		bool flows_pending, retries_pending;
+		int disable_ret, tunnel_ret;
+
+		mutex_lock(&fe->lock);
+		disable_ret = rtl_fe_disable_locked(fe);
+		tunnel_ret = rtl_fe_tunnel_cleanup_pending(fe);
+		flows_pending = !list_empty(&fe->flows);
+		retries_pending = !list_empty(&fe->retries);
+		mutex_unlock(&fe->lock);
+
+		cancel_delayed_work_sync(&fe->acct_work);
+		cancel_delayed_work_sync(&fe->age_work);
+		cancel_work_sync(&fe->neigh_work);
+		cancel_delayed_work_sync(&fe->cleanup_work);
+
+		if (disable_ret || tunnel_ret || flows_pending ||
+		    retries_pending) {
+			fe->error = disable_ret ? disable_ret : tunnel_ret;
+			if (!fe->error)
+				fe->error = -EBUSY;
+			dev_err(fe->dev,
+				"FE destroy deferred: disable=%d tunnel=%d flows=%s retries=%s (intentional leak)\n",
+				disable_ret, tunnel_ret,
+				flows_pending ? "pending" : "empty",
+				retries_pending ? "pending" : "empty");
+			/*
+			 * Intentional leak-for-safety: hardware may still
+			 * reference DMA memory or flow state, and the caller
+			 * has no way to retry once it drops this pointer.  Keep
+			 * the entire FE allocation permanently alive and return
+			 * an error so callers clear their pointer and never
+			 * touch this inert object again.
+			 */
+			return fe->error;
+		}
+	}
+	{
+		int cls_ret = rtl_fe_cls_exit(fe);
+
+		if (cls_ret) {
+			fe->error = cls_ret;
+			dev_err(fe->dev,
+				"FE destroy deferred: L3 CLS exit failed: %d (intentional leak)\n",
+				cls_ret);
+			return cls_ret;
+		}
+	}
 	rtl_fe_napt6_exit(fe);
-	mutex_lock(&fe->lock);
-	rtl_fe_disable_locked(fe);
-	mutex_unlock(&fe->lock);
-	cancel_delayed_work_sync(&fe->acct_work);
-	cancel_delayed_work_sync(&fe->age_work);
-	cancel_work_sync(&fe->neigh_work);
-	cancel_delayed_work_sync(&fe->cleanup_work);
-	rtl_fe_cls_exit(fe);
 	for (i = 0; i < FE_INTERFACES; i++) {
 		struct net *net;
 
@@ -5449,4 +5538,5 @@ void rtl_fe_destroy(struct rtl_fe *fe)
 	kvfree(fe->slot_flows);
 	kfree(fe->saved);
 	kfree(fe);
+	return 0;
 }
