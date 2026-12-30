@@ -2875,8 +2875,12 @@ static void rtl_fe_cleanup_work(struct work_struct *work)
 	struct rtl_fe_flow *flow, *next;
 	int ret, error, tunnel_err;
 
+	RTL_FE_TEST_MARK(fe, "cleanup_work_enter");
 	mutex_lock(&fe->lock);
+	RTL_FE_TEST_MARK(fe, "cleanup_work_locked retries_empty=%u",
+			 list_empty(&fe->retries));
 	error = rtl_fe_mcast_retry_unbound(fe);
+	RTL_FE_TEST_MARK(fe, "cleanup_work_mcast error=%d", error);
 	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_CLEANUP_WORK, -EIO);
 	if (ret && !error)
 		error = ret;
@@ -2886,14 +2890,17 @@ static void rtl_fe_cleanup_work(struct work_struct *work)
 			error = ret;
 		cond_resched();
 	}
+	RTL_FE_TEST_MARK(fe, "cleanup_work_retries error=%d", error);
 	tunnel_err = rtl_fe_tunnel_cleanup_pending(fe);
 	if (tunnel_err && !error)
 		error = tunnel_err;
 	if (!error && !READ_ONCE(fe->enabled) && fe->prepared &&
 	    list_empty(&fe->flows) && list_empty(&fe->retries)) {
+		RTL_FE_TEST_MARK(fe, "cleanup_work_restore_begin");
 		ret = rtl_fe_cls_port_pol3_clear_locked(fe);
 		if (!ret)
 			ret = rtl_fe_restore(fe);
+		RTL_FE_TEST_MARK(fe, "cleanup_work_restore_done ret=%d", ret);
 		if (ret)
 			error = ret;
 		else
@@ -2904,9 +2911,11 @@ static void rtl_fe_cleanup_work(struct work_struct *work)
 		mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
 	}
 	rtl_fe_collect_ports(fe);
+	RTL_FE_TEST_MARK(fe, "cleanup_work_unlock error=%d", error);
 	mutex_unlock(&fe->lock);
 	if (error)
 		dev_err_ratelimited(fe->dev, "flow entry cleanup failed: %d\n", error);
+	RTL_FE_TEST_MARK(fe, "cleanup_work_exit error=%d", error);
 }
 
 static void rtl_fe_rule_key(const struct rtl_fe_rule *data,
@@ -3500,8 +3509,11 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	    !netif_carrier_ok(data->input->netdev) ||
 	    !netif_carrier_ok(data->output->netdev))
 		return -EAGAIN;
-	if (cookie && rtl_fe_flow_find(fe, cookie))
+	if (cookie && rtl_fe_flow_find(fe, cookie)) {
+		RTL_FE_TEST_EEXIST(fe, data, cookie, 0, 0, 0,
+				   RTL_FE_TEST_EEXIST_COOKIE, -EEXIST);
 		return -EEXIST;
+	}
 	if (data->tunnel_type &&
 	    (data->kind == RTL_FE_RULE_BRIDGE ||
 	     !rtl_fe_tunnel_type_enabled(data->tunnel_type)))
@@ -3513,8 +3525,11 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	for (index = start; index < start + RTL_FE_HASH_BUCKET; index++) {
 		if (!test_bit(index, fe->hashes))
 			continue;
-		if (((__le32 *)fe->memory)[index] == cpu_to_le32(crc32))
+		if (((__le32 *)fe->memory)[index] == cpu_to_le32(crc32)) {
+			RTL_FE_TEST_EEXIST(fe, data, cookie, index, crc32, crc16,
+					   RTL_FE_TEST_EEXIST_HASH_CRC, -EEXIST);
 			return -EEXIST;
+		}
 	}
 	for (index = start; index < start + RTL_FE_HASH_BUCKET; index++)
 		if (!test_bit(index, fe->hashes))
@@ -3552,6 +3567,8 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	__set_bit(index, fe->hashes);
 	ret = rhashtable_insert_fast(&fe->cookies, &flow->node, rtl_fe_flow_params);
 	if (ret) {
+		RTL_FE_TEST_EEXIST(fe, data, flow->cookie, index, crc32, crc16,
+				   RTL_FE_TEST_EEXIST_RHASHTABLE, ret);
 		__clear_bit(index, fe->hashes);
 		kfree(flow);
 		return ret;
@@ -4015,6 +4032,8 @@ static int rtl_fe_flush_binding_locked(struct rtl_fe *fe,
 	struct rtl_fe_flow *flow, *next;
 	int err, ret = 0;
 
+	RTL_FE_TEST_MARK(fe, "flush_binding_enter port=%u binding=%px",
+			 port ? port->source : 0, binding);
 	list_for_each_entry_safe(flow, next, &fe->flows, list) {
 		bool owned = flow->binding == binding;
 
@@ -4028,6 +4047,7 @@ static int rtl_fe_flush_binding_locked(struct rtl_fe *fe,
 			ret = err;
 		cond_resched();
 	}
+	RTL_FE_TEST_MARK(fe, "flush_binding_exit ret=%d", ret);
 	return ret;
 }
 
@@ -4038,13 +4058,19 @@ static void rtl_fe_block_release(void *priv)
 	struct rtl_fe *fe = port->fe;
 	int ret;
 
+	RTL_FE_TEST_MARK(fe, "block_release_enter port=%u binding=%px",
+			 port->source, binding);
 	mutex_lock(&fe->lock);
+	RTL_FE_TEST_MARK(fe, "block_release_locked bindings=%u fe_bindings=%u",
+			 port->bindings, fe->bindings);
 	port->bindings--;
 	WRITE_ONCE(fe->bindings, fe->bindings - 1);
 	ret = rtl_fe_flush_binding_locked(fe, port, binding);
 	if (ret)
 		fe->error = ret;
 	rtl_fe_collect_ports(fe);
+	RTL_FE_TEST_MARK(fe, "block_release_unlock ret=%d error=%d",
+			 ret, fe->error);
 	mutex_unlock(&fe->lock);
 	kfree(binding);
 }
@@ -4096,7 +4122,10 @@ int rtl_fe_setup_tc(struct rtl_fe *fe, struct net_device *netdev,
 	if (block->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
 		return -EOPNOTSUPP;
 
+	RTL_FE_TEST_MARK(fe, "setup_tc_enter cmd=%u ifindex=%d",
+			 block->command, netdev ? netdev->ifindex : -1);
 	mutex_lock(&fe->lock);
+	RTL_FE_TEST_MARK(fe, "setup_tc_locked cmd=%u", block->command);
 	cb = NULL;
 	if (block->command == FLOW_BLOCK_UNBIND)
 		cb = rtl_fe_lookup_unbind_cb(fe, block->block, netdev, &port);
@@ -4160,7 +4189,10 @@ int rtl_fe_setup_tc(struct rtl_fe *fe, struct net_device *netdev,
 		break;
 	}
 unlock:
+	RTL_FE_TEST_MARK(fe, "setup_tc_unlock cmd=%u ret=%d",
+			 block->command, ret);
 	mutex_unlock(&fe->lock);
+	RTL_FE_TEST_MARK(fe, "setup_tc_exit cmd=%u", block->command);
 	return ret;
 }
 
@@ -4389,6 +4421,9 @@ static int rtl_fe_disable_locked(struct rtl_fe *fe)
 	unsigned int i;
 	int err, ret = 0;
 
+	RTL_FE_TEST_MARK(fe, "disable_enter prepared=%u flows_empty=%u retries_empty=%u",
+			 fe->prepared, list_empty(&fe->flows),
+			 list_empty(&fe->retries));
 	WRITE_ONCE(fe->enabled, false);
 	cancel_delayed_work_sync(&fe->age_work);
 	cancel_delayed_work_sync(&fe->acct_work);
@@ -4397,12 +4432,15 @@ static int rtl_fe_disable_locked(struct rtl_fe *fe)
 			rtl_fe_write(fe, RTL_NI_PORT_RX_CTRL(i), fe->lan_saved[i]);
 		rtl_fe_write(fe, RTL_NI_XGE_BYPASS_CFG, fe->xge_saved);
 		usleep_range(1000, 2000);
+		RTL_FE_TEST_MARK(fe, "disable_flows_begin");
 		list_for_each_entry_safe(flow, next, &fe->flows, list) {
 			err = rtl_fe_delete(fe, flow);
 			if (err && !ret)
 				ret = err;
 			cond_resched();
 		}
+		RTL_FE_TEST_MARK(fe, "disable_flows_done ret=%d retries_empty=%u",
+				 ret, list_empty(&fe->retries));
 		/*
 		 * Flows whose teardown failed stay in fe->retries; restoring
 		 * the hardware now would abandon them (and their hardware
@@ -4412,21 +4450,30 @@ static int rtl_fe_disable_locked(struct rtl_fe *fe)
 		if (!list_empty(&fe->retries)) {
 			if (!ret)
 				ret = -EBUSY;
+			RTL_FE_TEST_MARK(fe, "disable_retries_pending ret=%d",
+					 ret);
 			mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
 			rtl_fe_collect_ports(fe);
 			return ret;
 		}
 		ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_DISABLE, -EIO);
 		if (ret) {
+			RTL_FE_TEST_MARK(fe, "disable_test_fail ret=%d", ret);
 			mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
 			rtl_fe_collect_ports(fe);
 			return ret;
 		}
+		RTL_FE_TEST_MARK(fe, "disable_pol3_clear_begin");
 		err = rtl_fe_cls_port_pol3_clear_locked(fe);
 		if (err && !ret)
 			ret = err;
+		RTL_FE_TEST_MARK(fe, "disable_pol3_clear_done err=%d ret=%d",
+				 err, ret);
 		if (!err) {
+			RTL_FE_TEST_MARK(fe, "disable_restore_begin");
 			err = rtl_fe_restore(fe);
+			RTL_FE_TEST_MARK(fe, "disable_restore_done err=%d",
+					 err);
 			if (err && !ret)
 				ret = err;
 		}
@@ -4434,6 +4481,8 @@ static int rtl_fe_disable_locked(struct rtl_fe *fe)
 			mod_delayed_work(system_wq, &fe->cleanup_work, HZ);
 	}
 	rtl_fe_collect_ports(fe);
+	RTL_FE_TEST_MARK(fe, "disable_exit ret=%d prepared=%u", ret,
+			 fe->prepared);
 	return ret;
 }
 
@@ -4443,12 +4492,18 @@ static int rtl_fe_enable_locked(struct rtl_fe *fe)
 	unsigned int i;
 	int ret;
 
+	RTL_FE_TEST_MARK(fe, "enable_enter prepared=%u", fe->prepared);
 	if (fe->prepared) {
 		ret = rtl_fe_disable_locked(fe);
-		if (ret)
+		if (ret) {
+			RTL_FE_TEST_MARK(fe, "enable_disable_failed ret=%d",
+					 ret);
 			return ret;
+		}
 	}
+	RTL_FE_TEST_MARK(fe, "enable_prepare_begin");
 	ret = rtl_fe_prepare(fe);
+	RTL_FE_TEST_MARK(fe, "enable_prepare_done ret=%d", ret);
 	if (ret) {
 		int restore_ret = rtl_fe_restore(fe);
 
@@ -4463,6 +4518,7 @@ static int rtl_fe_enable_locked(struct rtl_fe *fe)
 		}
 		return ret;
 	}
+	RTL_FE_TEST_MARK(fe, "enable_pol3_sync_begin");
 	rtl_fe_cls_port_pol3_sync_locked(fe);
 
 	for (i = 0; i < FE_LAN_PORTS; i++)
@@ -4489,6 +4545,7 @@ static int rtl_fe_enable_locked(struct rtl_fe *fe)
 	mod_delayed_work(system_wq, &fe->acct_work, msecs_to_jiffies(250));
 	mod_delayed_work(system_wq, &fe->age_work,
 			 msecs_to_jiffies(FE_AGE_SWEEP_INTERVAL_MS));
+	RTL_FE_TEST_MARK(fe, "enable_done");
 	return 0;
 }
 
@@ -5548,6 +5605,7 @@ int rtl_fe_destroy(struct rtl_fe *fe)
 	if (!fe)
 		return 0;
 
+	RTL_FE_TEST_MARK(fe, "destroy_enter");
 	debugfs_remove_recursive(fe->debugfs);
 	unregister_netdevice_notifier(&fe->netdev_nb);
 	unregister_netevent_notifier(&fe->neigh_nb);
@@ -5555,16 +5613,24 @@ int rtl_fe_destroy(struct rtl_fe *fe)
 	rtl_fe_bridge_stop(fe->bridge);
 	rtl_fe_mcast_l3_stop(fe->mcast_l3);
 	cancel_delayed_work_sync(&fe->cleanup_work);
+	RTL_FE_TEST_MARK(fe, "destroy_disable_begin");
 	{
 		bool flows_pending, retries_pending;
 		int disable_ret, tunnel_ret;
 
 		mutex_lock(&fe->lock);
+		RTL_FE_TEST_MARK(fe, "destroy_disable_locked");
 		disable_ret = rtl_fe_disable_locked(fe);
+		RTL_FE_TEST_MARK(fe, "destroy_disable_done ret=%d",
+				 disable_ret);
 		tunnel_ret = rtl_fe_tunnel_cleanup_pending(fe);
+		RTL_FE_TEST_MARK(fe, "destroy_tunnel_done ret=%d",
+				 tunnel_ret);
 		flows_pending = !list_empty(&fe->flows);
 		retries_pending = !list_empty(&fe->retries);
 		mutex_unlock(&fe->lock);
+		RTL_FE_TEST_MARK(fe, "destroy_disable_unlocked flows=%u retries=%u",
+				 flows_pending, retries_pending);
 
 		cancel_delayed_work_sync(&fe->acct_work);
 		cancel_delayed_work_sync(&fe->age_work);
@@ -5592,6 +5658,7 @@ int rtl_fe_destroy(struct rtl_fe *fe)
 			return fe->error;
 		}
 	}
+	RTL_FE_TEST_MARK(fe, "destroy_cls_exit_begin");
 	{
 		int cls_ret = rtl_fe_cls_exit(fe);
 
@@ -5603,6 +5670,7 @@ int rtl_fe_destroy(struct rtl_fe *fe)
 			return cls_ret;
 		}
 	}
+	RTL_FE_TEST_MARK(fe, "destroy_cls_exit_done");
 	rtl_fe_napt6_exit(fe);
 	for (i = 0; i < FE_INTERFACES; i++) {
 		struct net *net;
@@ -5628,8 +5696,11 @@ int rtl_fe_destroy(struct rtl_fe *fe)
 	 * Flows are stopped above; release every remaining MCGID through the
 	 * reverse-order teardown (ARB MC FIB -> MCE -> MCGID).
 	 */
+	RTL_FE_TEST_MARK(fe, "destroy_mcast_exit_begin");
 	rtl_fe_mcast_exit(fe);
+	RTL_FE_TEST_MARK(fe, "destroy_tunnel_exit_begin");
 	rtl_fe_tunnel_exit(fe);
+	RTL_FE_TEST_MARK(fe, "destroy_flows_free_begin");
 	list_for_each_entry_safe(flow, flow_next, &fe->flows, list) {
 		list_del_init(&flow->retry);
 		list_del_init(&flow->bridge_list);
@@ -5656,6 +5727,7 @@ int rtl_fe_destroy(struct rtl_fe *fe)
 	kvfree(fe->age_row_mask);
 	kvfree(fe->slot_flows);
 	kfree(fe->saved);
+	RTL_FE_TEST_MARK(fe, "destroy_free");
 	kfree(fe);
 	return 0;
 }

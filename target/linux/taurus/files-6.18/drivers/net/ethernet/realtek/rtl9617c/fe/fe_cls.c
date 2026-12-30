@@ -1474,14 +1474,20 @@ int rtl_fe_cls_exit(struct rtl_fe *fe)
 	struct rtl_fe_cls_state *st = fe->cls;
 	int ret;
 
+	RTL_FE_TEST_MARK(fe, "cls_exit_enter st=%px", st);
 	if (!st)
 		return 0;
 	ret = RTL_FE_TEST_FAIL(fe, RTL_FE_TEST_PT_CLS_EXIT, -EIO);
 	if (ret)
 		return ret;
+	RTL_FE_TEST_MARK(fe, "cls_exit_flush_begin");
 	ret = cls_cmd_flush(fe, "all");
-	if (!ret)
+	RTL_FE_TEST_MARK(fe, "cls_exit_flush_done ret=%d", ret);
+	if (!ret) {
+		RTL_FE_TEST_MARK(fe, "cls_exit_pol3_clear_begin");
 		ret = rtl_fe_cls_port_pol3_clear_locked(fe);
+		RTL_FE_TEST_MARK(fe, "cls_exit_pol3_clear_done ret=%d", ret);
+	}
 	if (ret) {
 		/* Hardware rules are still active: keep the software state
 		 * so a later retry/flush can still address them instead of
@@ -1493,6 +1499,7 @@ int rtl_fe_cls_exit(struct rtl_fe *fe)
 	fe->cls = NULL;
 	mutex_destroy(&st->lock);
 	kfree(st);
+	RTL_FE_TEST_MARK(fe, "cls_exit_done");
 	return 0;
 }
 

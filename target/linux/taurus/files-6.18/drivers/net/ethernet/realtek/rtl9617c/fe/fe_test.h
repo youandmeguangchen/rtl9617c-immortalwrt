@@ -96,6 +96,12 @@ enum rtl_fe_test_point {
 #define RTL_FE_TEST_PROBE_POINT_COUNT RTL_FE_TEST_PT_PREPARE
 
 #if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
+#define RTL_FE_TEST_MARK_RING		64
+#define RTL_FE_TEST_MARK_LEN		96
+#define RTL_FE_TEST_EEXIST_RING		32
+
+struct rtl_fe_rule;
+
 struct rtl_fe_test_point_state {
 	bool enabled;
 	u32 fail_nth;
@@ -104,6 +110,40 @@ struct rtl_fe_test_point_state {
 	u64 hits;
 	u64 injected;
 	u64 seq;
+};
+
+struct rtl_fe_test_mark_entry {
+	u64 seq;
+	u64 ts_ns;
+	char msg[RTL_FE_TEST_MARK_LEN];
+};
+
+enum rtl_fe_test_eexist_source {
+	RTL_FE_TEST_EEXIST_COOKIE = 0,
+	RTL_FE_TEST_EEXIST_HASH_CRC,
+	RTL_FE_TEST_EEXIST_RHASHTABLE,
+	RTL_FE_TEST_EEXIST_SRC_MAX,
+};
+
+struct rtl_fe_test_eexist_entry {
+	u64 seq;
+	u64 cookie;
+	u64 jiffies;
+	u32 crc32;
+	u32 hash_index;
+	u32 source[4];
+	u32 destination[4];
+	u16 crc16;
+	u16 sport;
+	u16 dport;
+	u16 llid;
+	u8 proto;
+	u8 kind;
+	u8 ingress;
+	u8 profile;
+	u8 mask;
+	u8 source_type;
+	int err;
 };
 
 struct rtl_fe_test {
@@ -117,6 +157,14 @@ struct rtl_fe_test {
 	atomic64_t cmd_ok[RTL_FE_TEST_CMD_MAX];
 	int last_tunnel_index;
 	char last[192];
+	u32 mark_head;
+	u32 mark_count;
+	u64 mark_seq;
+	struct rtl_fe_test_mark_entry marks[RTL_FE_TEST_MARK_RING];
+	u32 eexist_head;
+	u32 eexist_count;
+	u64 eexist_seq;
+	struct rtl_fe_test_eexist_entry eexists[RTL_FE_TEST_EEXIST_RING];
 };
 
 void rtl_fe_test_state_init(struct rtl_fe *fe);
@@ -129,6 +177,11 @@ void rtl_fe_test_err(struct rtl_fe *fe, enum rtl_fe_test_cmd cmd,
 		     enum rtl_fe_test_stage stage, int err);
 enum rtl_fe_test_cmd rtl_fe_test_cmd_enter(struct rtl_fe *fe, int command);
 void rtl_fe_test_cmd_ok(struct rtl_fe *fe, enum rtl_fe_test_cmd cmd);
+void rtl_fe_test_mark(struct rtl_fe *fe, const char *fmt, ...);
+void rtl_fe_test_eexist(struct rtl_fe *fe, const struct rtl_fe_rule *data,
+			unsigned long cookie, unsigned int hash_index,
+			u32 crc32, u16 crc16,
+			enum rtl_fe_test_eexist_source source, int err);
 
 /* Hooks in fe_main.c so the debugfs test command can drive real paths. */
 int rtl_fe_test_disable(struct rtl_fe *fe);
@@ -165,6 +218,11 @@ int rtl_fe_test_enable(struct rtl_fe *fe);
 		else \
 			rtl_fe_test_cmd_ok((fe), (cmd)); \
 	} while (0)
+#define RTL_FE_TEST_MARK(fe, fmt, ...) \
+	rtl_fe_test_mark((fe), (fmt), ##__VA_ARGS__)
+#define RTL_FE_TEST_EEXIST(fe, data, cookie, index, crc32, crc16, source, err) \
+	rtl_fe_test_eexist((fe), (data), (cookie), (index), (crc32), \
+			   (crc16), (source), (err))
 #else
 #define RTL_FE_TEST_FAIL(fe, point, err) (0)
 #define RTL_FE_TEST_CB_DECL(cmd, stage)
@@ -175,6 +233,9 @@ int rtl_fe_test_enable(struct rtl_fe *fe);
 #define RTL_FE_TEST_OK_RETURN(fe, cmd) return 0
 #define RTL_FE_TEST_ERR_RETURN(fe, cmd, stage, err) do { return (err); } while (0)
 #define RTL_FE_TEST_FINISH(fe, cmd, stage, ret) do { } while (0)
+#define RTL_FE_TEST_MARK(fe, fmt, ...) do { } while (0)
+#define RTL_FE_TEST_EEXIST(fe, data, cookie, index, crc32, crc16, source, err) \
+	do { } while (0)
 
 static inline void rtl_fe_test_state_init(struct rtl_fe *fe) { }
 static inline void rtl_fe_test_global_init(void) { }

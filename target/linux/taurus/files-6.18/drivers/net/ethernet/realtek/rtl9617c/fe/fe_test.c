@@ -10,8 +10,10 @@
 #include <linux/errno.h>
 #include <linux/fs.h>
 #include <linux/in.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/kstrtox.h>
+#include <linux/ktime.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -612,6 +614,248 @@ static const struct file_operations rtl_fe_test_errors_fops = {
 	.release = single_release,
 };
 
+/* --- per-flow install EEXIST diagnostics --- */
+
+static const char * const
+rtl_fe_test_eexist_source_names[RTL_FE_TEST_EEXIST_SRC_MAX] = {
+	[RTL_FE_TEST_EEXIST_COOKIE] = "cookie",
+	[RTL_FE_TEST_EEXIST_HASH_CRC] = "hash_crc",
+	[RTL_FE_TEST_EEXIST_RHASHTABLE] = "rhashtable",
+};
+
+void rtl_fe_test_eexist(struct rtl_fe *fe, const struct rtl_fe_rule *data,
+			unsigned long cookie, unsigned int hash_index,
+			u32 crc32, u16 crc16,
+			enum rtl_fe_test_eexist_source source, int err)
+{
+	unsigned long flags;
+	struct rtl_fe_test_eexist_entry *entry;
+	u32 idx;
+	u64 seq;
+
+	if (!fe || !fe->test.initialized || err != -EEXIST)
+		return;
+	if ((unsigned int)source >= RTL_FE_TEST_EEXIST_SRC_MAX)
+		source = RTL_FE_TEST_EEXIST_RHASHTABLE;
+
+	spin_lock_irqsave(&fe->test.lock, flags);
+	idx = fe->test.eexist_head;
+	entry = &fe->test.eexists[idx];
+	memset(entry, 0, sizeof(*entry));
+	seq = ++fe->test.eexist_seq;
+	entry->seq = seq;
+	entry->cookie = cookie;
+	entry->jiffies = jiffies;
+	entry->crc32 = crc32;
+	entry->crc16 = crc16;
+	entry->hash_index = hash_index;
+	entry->source_type = (u8)source;
+	entry->err = err;
+	if (data) {
+		entry->kind = (u8)data->kind;
+		entry->proto = data->key.protocol;
+		entry->sport = data->key.source_port;
+		entry->dport = data->key.destination_port;
+		entry->llid = data->key.llid;
+		entry->ingress = data->key.ingress;
+		entry->profile = data->key.profile;
+		entry->mask = data->key.mask;
+		memcpy(entry->source, data->key.source, sizeof(entry->source));
+		memcpy(entry->destination, data->key.destination,
+		       sizeof(entry->destination));
+	}
+	fe->test.eexist_head = (idx + 1) % RTL_FE_TEST_EEXIST_RING;
+	if (fe->test.eexist_count < RTL_FE_TEST_EEXIST_RING)
+		fe->test.eexist_count++;
+	spin_unlock_irqrestore(&fe->test.lock, flags);
+
+	pr_notice("rtl9617c-fe-test: eexist seq=%llu source=%s cookie=0x%lx crc32=0x%08x index=%u errno=%d\n",
+		  seq, rtl_fe_test_eexist_source_names[source], cookie, crc32,
+		  hash_index, err);
+}
+
+static int rtl_fe_test_eexist_show(struct seq_file *s, void *unused)
+{
+	struct rtl_fe *fe = s->private;
+	u32 head, count, start, i;
+
+	if (!fe || !fe->test.initialized)
+		return -ENODEV;
+
+	spin_lock_irq(&fe->test.lock);
+	count = fe->test.eexist_count;
+	if (count > RTL_FE_TEST_EEXIST_RING)
+		count = RTL_FE_TEST_EEXIST_RING;
+	head = fe->test.eexist_head;
+	spin_unlock_irq(&fe->test.lock);
+	start = (head + RTL_FE_TEST_EEXIST_RING - count) % RTL_FE_TEST_EEXIST_RING;
+	for (i = 0; i < count; i++) {
+		struct rtl_fe_test_eexist_entry e;
+		u32 idx = (start + i) % RTL_FE_TEST_EEXIST_RING;
+		const char *source_name;
+
+		spin_lock_irq(&fe->test.lock);
+		e = fe->test.eexists[idx];
+		spin_unlock_irq(&fe->test.lock);
+		source_name = e.source_type < RTL_FE_TEST_EEXIST_SRC_MAX ?
+			      rtl_fe_test_eexist_source_names[e.source_type] :
+			      "unknown";
+		seq_printf(s,
+			   "seq=%llu source=%s cookie=0x%016llx jiffies=%llu kind=%u proto=%u sport=%u dport=%u src=%08x:%08x:%08x:%08x dst=%08x:%08x:%08x:%08x index=%u crc32=0x%08x crc16=0x%04x llid=%u ingress=%u profile=%u mask=%u errno=%d\n",
+			   e.seq, source_name, e.cookie, e.jiffies, e.kind,
+			   e.proto, e.sport, e.dport, e.source[0], e.source[1],
+			   e.source[2], e.source[3], e.destination[0],
+			   e.destination[1], e.destination[2],
+			   e.destination[3], e.hash_index, e.crc32, e.crc16,
+			   e.llid, e.ingress, e.profile, e.mask, e.err);
+	}
+	return 0;
+}
+
+static int rtl_fe_test_eexist_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, rtl_fe_test_eexist_show, inode->i_private);
+}
+
+static ssize_t rtl_fe_test_eexist_write(struct file *file,
+					const char __user *ubuf,
+					size_t count, loff_t *ppos)
+{
+	struct seq_file *s = file->private_data;
+	struct rtl_fe *fe = s ? s->private : NULL;
+	char buf[32], *line;
+	unsigned long flags;
+
+	if (!fe || !fe->test.initialized)
+		return -ENODEV;
+	if (!count || count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	line = strim(buf);
+	if (!sysfs_streq(line, "reset"))
+		return -EINVAL;
+	spin_lock_irqsave(&fe->test.lock, flags);
+	fe->test.eexist_head = 0;
+	fe->test.eexist_count = 0;
+	fe->test.eexist_seq = 0;
+	memset(fe->test.eexists, 0, sizeof(fe->test.eexists));
+	spin_unlock_irqrestore(&fe->test.lock, flags);
+	return count;
+}
+
+static const struct file_operations rtl_fe_test_eexist_fops = {
+	.owner = THIS_MODULE,
+	.open = rtl_fe_test_eexist_open,
+	.read = seq_read,
+	.write = rtl_fe_test_eexist_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+/* --- FIX-01 lifecycle progress markers --- */
+
+void rtl_fe_test_mark(struct rtl_fe *fe, const char *fmt, ...)
+{
+	unsigned long flags;
+	char msg[RTL_FE_TEST_MARK_LEN];
+	struct rtl_fe_test_mark_entry *entry;
+	va_list args;
+	u32 idx;
+	u64 seq;
+
+	if (!fe || !fe->test.initialized)
+		return;
+	va_start(args, fmt);
+	vscnprintf(msg, sizeof(msg), fmt, args);
+	va_end(args);
+
+	spin_lock_irqsave(&fe->test.lock, flags);
+	idx = fe->test.mark_head;
+	entry = &fe->test.marks[idx];
+	seq = ++fe->test.mark_seq;
+	entry->seq = seq;
+	entry->ts_ns = ktime_get_ns();
+	strscpy(entry->msg, msg, sizeof(entry->msg));
+	fe->test.mark_head = (idx + 1) % RTL_FE_TEST_MARK_RING;
+	if (fe->test.mark_count < RTL_FE_TEST_MARK_RING)
+		fe->test.mark_count++;
+	spin_unlock_irqrestore(&fe->test.lock, flags);
+
+	pr_notice("rtl9617c-fe-test: mark=%llu %s\n", seq, msg);
+}
+
+static int rtl_fe_test_marks_show(struct seq_file *s, void *unused)
+{
+	struct rtl_fe *fe = s->private;
+	u32 head, count, start, i;
+
+	if (!fe || !fe->test.initialized)
+		return -ENODEV;
+
+	spin_lock_irq(&fe->test.lock);
+	count = fe->test.mark_count;
+	if (count > RTL_FE_TEST_MARK_RING)
+		count = RTL_FE_TEST_MARK_RING;
+	head = fe->test.mark_head;
+	spin_unlock_irq(&fe->test.lock);
+	start = (head + RTL_FE_TEST_MARK_RING - count) % RTL_FE_TEST_MARK_RING;
+	for (i = 0; i < count; i++) {
+		struct rtl_fe_test_mark_entry e;
+		u32 idx = (start + i) % RTL_FE_TEST_MARK_RING;
+
+		spin_lock_irq(&fe->test.lock);
+		e = fe->test.marks[idx];
+		spin_unlock_irq(&fe->test.lock);
+		seq_printf(s, "seq=%llu ts_ns=%llu msg=%s\n",
+			   e.seq, e.ts_ns, e.msg);
+	}
+	return 0;
+}
+
+static int rtl_fe_test_marks_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, rtl_fe_test_marks_show, inode->i_private);
+}
+
+static ssize_t rtl_fe_test_marks_write(struct file *file,
+				       const char __user *ubuf,
+				       size_t count, loff_t *ppos)
+{
+	struct seq_file *s = file->private_data;
+	struct rtl_fe *fe = s ? s->private : NULL;
+	char buf[32], *line;
+	unsigned long flags;
+
+	if (!fe || !fe->test.initialized)
+		return -ENODEV;
+	if (!count || count >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	line = strim(buf);
+	if (!sysfs_streq(line, "reset"))
+		return -EINVAL;
+	spin_lock_irqsave(&fe->test.lock, flags);
+	fe->test.mark_head = 0;
+	fe->test.mark_count = 0;
+	fe->test.mark_seq = 0;
+	memset(fe->test.marks, 0, sizeof(fe->test.marks));
+	spin_unlock_irqrestore(&fe->test.lock, flags);
+	return count;
+}
+
+static const struct file_operations rtl_fe_test_marks_fops = {
+	.owner = THIS_MODULE,
+	.open = rtl_fe_test_marks_open,
+	.read = seq_read,
+	.write = rtl_fe_test_marks_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 /* --- synthetic tunnel / FE lifecycle commands --- */
 
 static void rtl_fe_test_record(struct rtl_fe *fe, int tunnel_index,
@@ -860,6 +1104,10 @@ void rtl_fe_test_debugfs_init(struct rtl_fe *fe)
 			    &rtl_fe_test_failpoints_fops);
 	debugfs_create_file("errors", 0600, fe->debugfs, fe,
 			    &rtl_fe_test_errors_fops);
+	debugfs_create_file("eexist", 0600, fe->debugfs, fe,
+			    &rtl_fe_test_eexist_fops);
+	debugfs_create_file("marks", 0600, fe->debugfs, fe,
+			    &rtl_fe_test_marks_fops);
 	debugfs_create_file("test", 0600, fe->debugfs, fe,
 			    &rtl_fe_test_cmd_fops);
 }
