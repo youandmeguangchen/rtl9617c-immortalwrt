@@ -2,6 +2,7 @@
 #ifndef RTL9617C_FE_PRIV_H
 #define RTL9617C_FE_PRIV_H
 
+#include <linux/atomic.h>
 #include <linux/bitmap.h>
 #include <linux/etherdevice.h>
 #include <linux/list.h>
@@ -292,6 +293,49 @@ struct rtl_fe_rule {
 	struct rtl_fe_acct_chain out_acct;
 };
 
+enum rtl_fe_offload_errno {
+	RTL_FE_OFFLOAD_ERR_EOPNOTSUPP = 0,
+	RTL_FE_OFFLOAD_ERR_ENOENT,
+	RTL_FE_OFFLOAD_ERR_EEXIST,
+	RTL_FE_OFFLOAD_ERR_EAGAIN,
+	RTL_FE_OFFLOAD_ERR_ENODEV,
+	RTL_FE_OFFLOAD_ERR_ENOMEM,
+	RTL_FE_OFFLOAD_ERR_ENOSPC,
+	RTL_FE_OFFLOAD_ERR_EINVAL,
+	RTL_FE_OFFLOAD_ERR_EIO,
+	RTL_FE_OFFLOAD_ERR_EBUSY,
+	RTL_FE_OFFLOAD_ERR_EOVERFLOW,
+	RTL_FE_OFFLOAD_ERR_EFAULT,
+	RTL_FE_OFFLOAD_ERR_OTHER,
+	RTL_FE_OFFLOAD_ERR_MAX,
+};
+
+/*
+ * Production-safe aggregate flow-offload counters.  These only record counts
+ * and errno classes; no flow, tuple, cookie or device identity is retained.
+ */
+struct rtl_fe_offload_stats {
+	atomic64_t replace_callbacks;
+	atomic64_t replace_skip_bad_type;
+	atomic64_t replace_skip_chain;
+	atomic64_t replace_skip_retired;
+	atomic64_t replace_skip_no_meta;
+	atomic64_t replace_skip_port_mismatch;
+	atomic64_t replace_skip_disabled;
+	atomic64_t parse_prepare_fail[RTL_FE_OFFLOAD_ERR_MAX];
+	atomic64_t parse_finish_fail[RTL_FE_OFFLOAD_ERR_MAX];
+	atomic64_t install_attempts;
+	atomic64_t install_success;
+	atomic64_t install_fail[RTL_FE_OFFLOAD_ERR_MAX];
+	atomic64_t install_rollback_fail;
+	atomic64_t destroy_callbacks;
+	atomic64_t destroy_success;
+	atomic64_t destroy_skip_lookup;
+	atomic64_t destroy_skip_deleting;
+	atomic64_t destroy_skip_owner_mismatch;
+	atomic64_t destroy_fail[RTL_FE_OFFLOAD_ERR_MAX];
+};
+
 struct rtl_fe {
 	struct device *dev;
 	struct regmap *regs;
@@ -347,6 +391,7 @@ struct rtl_fe {
 	u64 installs;
 	u64 deletes;
 	u64 misses;
+	struct rtl_fe_offload_stats offload_stats;
 	u32 *saved;
 	u32 mask_saved[RTL_FE_MASK_WORDS];
 	u32 wifi_mask_saved[FE_WIFI_MASKS][RTL_FE_MASK_WORDS];

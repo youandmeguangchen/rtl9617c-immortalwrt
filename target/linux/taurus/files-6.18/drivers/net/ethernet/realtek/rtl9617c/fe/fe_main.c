@@ -3780,6 +3780,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 
 rollback:
 	if (rtl_fe_delete(fe, flow)) {
+		atomic64_inc(&fe->offload_stats.install_rollback_fail);
 		fe->error = ret;
 		/* A published L3 multicast hash still needs its replication
 		 * group. The caller attaches it to this pending deletion
@@ -3849,6 +3850,54 @@ struct rtl_fe_binding {
 	struct rtl_fe_port *port;
 };
 
+static const char * const rtl_fe_offload_errno_names[RTL_FE_OFFLOAD_ERR_MAX] = {
+	[RTL_FE_OFFLOAD_ERR_EOPNOTSUPP] = "EOPNOTSUPP",
+	[RTL_FE_OFFLOAD_ERR_ENOENT] = "ENOENT",
+	[RTL_FE_OFFLOAD_ERR_EEXIST] = "EEXIST",
+	[RTL_FE_OFFLOAD_ERR_EAGAIN] = "EAGAIN",
+	[RTL_FE_OFFLOAD_ERR_ENODEV] = "ENODEV",
+	[RTL_FE_OFFLOAD_ERR_ENOMEM] = "ENOMEM",
+	[RTL_FE_OFFLOAD_ERR_ENOSPC] = "ENOSPC",
+	[RTL_FE_OFFLOAD_ERR_EINVAL] = "EINVAL",
+	[RTL_FE_OFFLOAD_ERR_EIO] = "EIO",
+	[RTL_FE_OFFLOAD_ERR_EBUSY] = "EBUSY",
+	[RTL_FE_OFFLOAD_ERR_EOVERFLOW] = "EOVERFLOW",
+	[RTL_FE_OFFLOAD_ERR_EFAULT] = "EFAULT",
+	[RTL_FE_OFFLOAD_ERR_OTHER] = "OTHER",
+};
+
+static enum rtl_fe_offload_errno rtl_fe_offload_errno_index(int err)
+{
+	switch (err) {
+	case -EOPNOTSUPP:
+		return RTL_FE_OFFLOAD_ERR_EOPNOTSUPP;
+	case -ENOENT:
+		return RTL_FE_OFFLOAD_ERR_ENOENT;
+	case -EEXIST:
+		return RTL_FE_OFFLOAD_ERR_EEXIST;
+	case -EAGAIN:
+		return RTL_FE_OFFLOAD_ERR_EAGAIN;
+	case -ENODEV:
+		return RTL_FE_OFFLOAD_ERR_ENODEV;
+	case -ENOMEM:
+		return RTL_FE_OFFLOAD_ERR_ENOMEM;
+	case -ENOSPC:
+		return RTL_FE_OFFLOAD_ERR_ENOSPC;
+	case -EINVAL:
+		return RTL_FE_OFFLOAD_ERR_EINVAL;
+	case -EIO:
+		return RTL_FE_OFFLOAD_ERR_EIO;
+	case -EBUSY:
+		return RTL_FE_OFFLOAD_ERR_EBUSY;
+	case -EOVERFLOW:
+		return RTL_FE_OFFLOAD_ERR_EOVERFLOW;
+	case -EFAULT:
+		return RTL_FE_OFFLOAD_ERR_EFAULT;
+	default:
+		return RTL_FE_OFFLOAD_ERR_OTHER;
+	}
+}
+
 static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 {
 	struct flow_cls_offload *cls = type_data;
@@ -3863,8 +3912,19 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 
 	RTL_FE_TEST_CB_ENTER_CLS(fe, type == TC_SETUP_CLSFLOWER, cls, tcmd);
 	RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_CB_TYPE);
-	if (type != TC_SETUP_CLSFLOWER || cls->common.chain_index)
+	if (type != TC_SETUP_CLSFLOWER) {
+		atomic64_inc(&fe->offload_stats.replace_skip_bad_type);
 		RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -EOPNOTSUPP);
+	}
+	if (cls->command == FLOW_CLS_REPLACE)
+		atomic64_inc(&fe->offload_stats.replace_callbacks);
+	else if (cls->command == FLOW_CLS_DESTROY)
+		atomic64_inc(&fe->offload_stats.destroy_callbacks);
+	if (cls->common.chain_index) {
+		if (cls->command == FLOW_CLS_REPLACE)
+			atomic64_inc(&fe->offload_stats.replace_skip_chain);
+		RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -EOPNOTSUPP);
+	}
 
 	/* Filter non-matching ports and run lockless fast paths before taking
 	 * fe->lock: nf_flow_table broadcasts every tuple command across all
@@ -3875,27 +3935,33 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 		struct flow_match_meta meta;
 
 		if (READ_ONCE(port->retired)) {
+			atomic64_inc(&fe->offload_stats.replace_skip_retired);
 			RTL_FE_TEST_STAGE(tstage,
 					  RTL_FE_TEST_STAGE_CB_PORT_RETIRED);
 			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -ENODEV);
 		}
 		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+			atomic64_inc(&fe->offload_stats.replace_skip_no_meta);
 			RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_CB_NO_META);
 			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -EOPNOTSUPP);
 		}
 		flow_rule_match_meta(rule, &meta);
 		if (meta.key->ingress_ifindex != port->netdev->ifindex) {
+			atomic64_inc(&fe->offload_stats.replace_skip_port_mismatch);
 			RTL_FE_TEST_STAGE(tstage,
 					  RTL_FE_TEST_STAGE_CB_PORT_MISMATCH);
 			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -EOPNOTSUPP);
 		}
 		if (!READ_ONCE(fe->enabled)) {
+			atomic64_inc(&fe->offload_stats.replace_skip_disabled);
 			RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_CB_DISABLED);
 			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -EAGAIN);
 		}
 		memset(&data, 0, sizeof(data));
 		ret = rtl_fe_parse_prepare(port, cls, &data, &out_dev);
 		if (ret) {
+			atomic64_inc(&fe->offload_stats.parse_prepare_fail[
+				rtl_fe_offload_errno_index(ret)]);
 			RTL_FE_TEST_STAGE(tstage,
 					  RTL_FE_TEST_STAGE_PARSE_PREPARE);
 			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, ret);
@@ -3937,6 +4003,7 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 		owned = flow && READ_ONCE(flow->input) == port;
 		rcu_read_unlock();
 		if (!owned) {
+			atomic64_inc(&fe->offload_stats.destroy_skip_lookup);
 			RTL_FE_TEST_STAGE(tstage,
 					  RTL_FE_TEST_STAGE_DESTROY_LOOKUP);
 			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -ENOENT);
@@ -3959,19 +4026,30 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 		 */
 		RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_PARSE_FINISH);
 		ret = rtl_fe_parse_finish(port, &data, out_dev);
-		if (!ret) {
+		if (ret) {
+			atomic64_inc(&fe->offload_stats.parse_finish_fail[
+				rtl_fe_offload_errno_index(ret)]);
+		} else {
 			data.binding = binding;
 			RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_INSTALL);
+			atomic64_inc(&fe->offload_stats.install_attempts);
 			ret = rtl_fe_install(port, &data, cls->cookie, NULL);
+			if (!ret)
+				atomic64_inc(&fe->offload_stats.install_success);
+			else
+				atomic64_inc(&fe->offload_stats.install_fail[
+					rtl_fe_offload_errno_index(ret)]);
 		}
 		break;
 	case FLOW_CLS_DESTROY:
 		flow = rtl_fe_flow_find(fe, cls->cookie);
 		if (!flow || flow->input != port) {
+			atomic64_inc(&fe->offload_stats.destroy_skip_lookup);
 			RTL_FE_TEST_STAGE(tstage,
 					  RTL_FE_TEST_STAGE_DESTROY_LOOKUP);
 			ret = -ENOENT;
 		} else if (flow->deleting) {
+			atomic64_inc(&fe->offload_stats.destroy_skip_deleting);
 			RTL_FE_TEST_STAGE(tstage,
 					  RTL_FE_TEST_STAGE_DESTROY_DELETING);
 			ret = -EAGAIN;
@@ -3980,6 +4058,7 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 			 * This cookie was superseded by a refresh re-add
 			 * under a new cookie; do not destroy the live rule.
 			 */
+			atomic64_inc(&fe->offload_stats.destroy_skip_owner_mismatch);
 			RTL_FE_TEST_STAGE(tstage,
 					  RTL_FE_TEST_STAGE_DESTROY_OWNER);
 			ret = -ENOENT;
@@ -3987,6 +4066,11 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 			RTL_FE_TEST_STAGE(tstage,
 					  RTL_FE_TEST_STAGE_DESTROY_DELETE);
 			ret = rtl_fe_delete(fe, flow);
+			if (!ret)
+				atomic64_inc(&fe->offload_stats.destroy_success);
+			else
+				atomic64_inc(&fe->offload_stats.destroy_fail[
+					rtl_fe_offload_errno_index(ret)]);
 		}
 		rtl_fe_collect_ports(fe);
 		break;
@@ -4855,6 +4939,88 @@ static int rtl_fe_state_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(rtl_fe_state);
 
+static int rtl_fe_offload_stats_show(struct seq_file *s, void *unused)
+{
+	struct rtl_fe *fe = s->private;
+	const struct rtl_fe_offload_stats *st = &fe->offload_stats;
+	s64 parse_prepare_total = 0, parse_finish_total = 0;
+	s64 install_fail_total = 0, destroy_fail_total = 0;
+	s64 v;
+	int i;
+
+	for (i = 0; i < RTL_FE_OFFLOAD_ERR_MAX; i++) {
+		parse_prepare_total += atomic64_read(&st->parse_prepare_fail[i]);
+		parse_finish_total += atomic64_read(&st->parse_finish_fail[i]);
+		install_fail_total += atomic64_read(&st->install_fail[i]);
+		destroy_fail_total += atomic64_read(&st->destroy_fail[i]);
+	}
+
+	seq_printf(s, "replace_callbacks=%lld\n",
+		   (long long)atomic64_read(&st->replace_callbacks));
+	seq_printf(s, "replace_skip_bad_type=%lld\n",
+		   (long long)atomic64_read(&st->replace_skip_bad_type));
+	seq_printf(s, "replace_skip_chain=%lld\n",
+		   (long long)atomic64_read(&st->replace_skip_chain));
+	seq_printf(s, "replace_skip_retired=%lld\n",
+		   (long long)atomic64_read(&st->replace_skip_retired));
+	seq_printf(s, "replace_skip_no_meta=%lld\n",
+		   (long long)atomic64_read(&st->replace_skip_no_meta));
+	seq_printf(s, "replace_skip_port_mismatch=%lld\n",
+		   (long long)atomic64_read(&st->replace_skip_port_mismatch));
+	seq_printf(s, "replace_skip_disabled=%lld\n",
+		   (long long)atomic64_read(&st->replace_skip_disabled));
+	seq_printf(s, "parse_prepare_fail=%lld\n", (long long)parse_prepare_total);
+	for (i = 0; i < RTL_FE_OFFLOAD_ERR_MAX; i++) {
+		v = atomic64_read(&st->parse_prepare_fail[i]);
+		if (v)
+			seq_printf(s, "parse_prepare_fail_reason[%s]=%lld\n",
+				   rtl_fe_offload_errno_names[i],
+				   (long long)v);
+	}
+	seq_printf(s, "parse_finish_fail=%lld\n", (long long)parse_finish_total);
+	for (i = 0; i < RTL_FE_OFFLOAD_ERR_MAX; i++) {
+		v = atomic64_read(&st->parse_finish_fail[i]);
+		if (v)
+			seq_printf(s, "parse_finish_fail_reason[%s]=%lld\n",
+				   rtl_fe_offload_errno_names[i],
+				   (long long)v);
+	}
+	seq_printf(s, "install_attempts=%lld\n",
+		   (long long)atomic64_read(&st->install_attempts));
+	seq_printf(s, "install_success=%lld\n",
+		   (long long)atomic64_read(&st->install_success));
+	seq_printf(s, "install_fail=%lld\n", (long long)install_fail_total);
+	for (i = 0; i < RTL_FE_OFFLOAD_ERR_MAX; i++) {
+		v = atomic64_read(&st->install_fail[i]);
+		if (v)
+			seq_printf(s, "install_fail_reason[%s]=%lld\n",
+				   rtl_fe_offload_errno_names[i],
+				   (long long)v);
+	}
+	seq_printf(s, "install_rollback_fail=%lld\n",
+		   (long long)atomic64_read(&st->install_rollback_fail));
+	seq_printf(s, "destroy_callbacks=%lld\n",
+		   (long long)atomic64_read(&st->destroy_callbacks));
+	seq_printf(s, "destroy_success=%lld\n",
+		   (long long)atomic64_read(&st->destroy_success));
+	seq_printf(s, "destroy_skip_lookup=%lld\n",
+		   (long long)atomic64_read(&st->destroy_skip_lookup));
+	seq_printf(s, "destroy_skip_deleting=%lld\n",
+		   (long long)atomic64_read(&st->destroy_skip_deleting));
+	seq_printf(s, "destroy_skip_owner_mismatch=%lld\n",
+		   (long long)atomic64_read(&st->destroy_skip_owner_mismatch));
+	seq_printf(s, "destroy_fail=%lld\n", (long long)destroy_fail_total);
+	for (i = 0; i < RTL_FE_OFFLOAD_ERR_MAX; i++) {
+		v = atomic64_read(&st->destroy_fail[i]);
+		if (v)
+			seq_printf(s, "destroy_fail_reason[%s]=%lld\n",
+				   rtl_fe_offload_errno_names[i],
+				   (long long)v);
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(rtl_fe_offload_stats);
+
 static int rtl_fe_flows_show(struct seq_file *s, void *unused)
 {
 	static const char * const kind[] = { "ipv4", "ipv6", "bridge" };
@@ -5286,6 +5452,8 @@ static void rtl_fe_debugfs_init(struct rtl_fe *fe)
 {
 	fe->debugfs = debugfs_create_dir(dev_name(fe->dev), NULL);
 	debugfs_create_file("state", 0400, fe->debugfs, fe, &rtl_fe_state_fops);
+	debugfs_create_file("offload_stats", 0400, fe->debugfs, fe,
+			    &rtl_fe_offload_stats_fops);
 	debugfs_create_file("flows", 0400, fe->debugfs, fe, &rtl_fe_flows_fops);
 	debugfs_create_file("resources", 0400, fe->debugfs, fe,
 			    &rtl_fe_resources_fops);

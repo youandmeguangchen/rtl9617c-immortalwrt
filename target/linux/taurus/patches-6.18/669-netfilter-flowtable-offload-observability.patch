@@ -1,0 +1,498 @@
+Subject: [PATCH] netfilter: flowtable: add production-safe offload failure counters
+
+Add lightweight aggregate counters for the hardware flowtable offload
+path, exposed read-only at /proc/net/nf_flow_offload_stats.  Count add
+requests, work allocation skips/failures, rule allocation/match/action
+failures by errno class, per-direction callback results, partial/full
+success, and software-fallback events without retaining any flow or
+tuple identity.
+
+---
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index f069fe3..3506ca5 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1,12 +1,17 @@
++#include <linux/atomic.h>
++#include <linux/errno.h>
+ #include <linux/kernel.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+ #include <linux/netfilter.h>
++#include <linux/proc_fs.h>
+ #include <linux/rhashtable.h>
+ #include <linux/netdevice.h>
+ #include <linux/ppp_defs.h>
++#include <linux/seq_file.h>
+ #include <linux/tc_act/tc_csum.h>
+ #include <net/flow_offload.h>
++#include <net/net_namespace.h>
+ #include <net/netfilter/nf_flow_table.h>
+ #include <net/netfilter/nf_tables.h>
+ #include <net/netfilter/nf_conntrack.h>
+@@ -19,6 +24,107 @@
+ static struct workqueue_struct *nf_flow_offload_add_wq;
+ static struct workqueue_struct *nf_flow_offload_del_wq;
+ static struct workqueue_struct *nf_flow_offload_stats_wq;
++static struct proc_dir_entry *nf_flow_stats_proc;
++
++enum nf_flow_offload_errno {
++	NF_FLOW_OFFLOAD_ERR_EOPNOTSUPP = 0,
++	NF_FLOW_OFFLOAD_ERR_ENOENT,
++	NF_FLOW_OFFLOAD_ERR_EEXIST,
++	NF_FLOW_OFFLOAD_ERR_EAGAIN,
++	NF_FLOW_OFFLOAD_ERR_ENODEV,
++	NF_FLOW_OFFLOAD_ERR_ENOMEM,
++	NF_FLOW_OFFLOAD_ERR_ENOSPC,
++	NF_FLOW_OFFLOAD_ERR_EINVAL,
++	NF_FLOW_OFFLOAD_ERR_EIO,
++	NF_FLOW_OFFLOAD_ERR_EBUSY,
++	NF_FLOW_OFFLOAD_ERR_EOVERFLOW,
++	NF_FLOW_OFFLOAD_ERR_EFAULT,
++	NF_FLOW_OFFLOAD_ERR_OTHER,
++	NF_FLOW_OFFLOAD_ERR_MAX,
++};
++
++static const char * const nf_flow_offload_errno_names[NF_FLOW_OFFLOAD_ERR_MAX] = {
++	[NF_FLOW_OFFLOAD_ERR_EOPNOTSUPP] = "EOPNOTSUPP",
++	[NF_FLOW_OFFLOAD_ERR_ENOENT] = "ENOENT",
++	[NF_FLOW_OFFLOAD_ERR_EEXIST] = "EEXIST",
++	[NF_FLOW_OFFLOAD_ERR_EAGAIN] = "EAGAIN",
++	[NF_FLOW_OFFLOAD_ERR_ENODEV] = "ENODEV",
++	[NF_FLOW_OFFLOAD_ERR_ENOMEM] = "ENOMEM",
++	[NF_FLOW_OFFLOAD_ERR_ENOSPC] = "ENOSPC",
++	[NF_FLOW_OFFLOAD_ERR_EINVAL] = "EINVAL",
++	[NF_FLOW_OFFLOAD_ERR_EIO] = "EIO",
++	[NF_FLOW_OFFLOAD_ERR_EBUSY] = "EBUSY",
++	[NF_FLOW_OFFLOAD_ERR_EOVERFLOW] = "EOVERFLOW",
++	[NF_FLOW_OFFLOAD_ERR_EFAULT] = "EFAULT",
++	[NF_FLOW_OFFLOAD_ERR_OTHER] = "OTHER",
++};
++
++/*
++ * Production-safe aggregate flow-offload counters.  They record events and
++ * errno classes only; no flow, tuple, host or device identity is retained.
++ */
++struct nf_flow_offload_stats {
++	atomic64_t add_requests;
++	atomic64_t add_skip_pending;
++	atomic64_t add_skip_hw_dying;
++	atomic64_t add_work_alloc_fail;
++	atomic64_t add_queue_fail;
++	atomic64_t add_neigh_changed;
++	atomic64_t add_fail_alloc;
++	atomic64_t add_fail_alloc_tunnel;
++	atomic64_t add_fail_rule_orig;
++	atomic64_t add_fail_rule_reply;
++	atomic64_t add_rule_alloc_mem_fail;
++	atomic64_t add_rule_match_fail[NF_FLOW_OFFLOAD_ERR_MAX];
++	atomic64_t add_rule_action_fail[NF_FLOW_OFFLOAD_ERR_MAX];
++	atomic64_t add_fail_no_callback;
++	atomic64_t add_fail_no_callback_tunnel;
++	atomic64_t add_success_full;
++	atomic64_t add_success_partial;
++	atomic64_t dir_orig_attempts;
++	atomic64_t dir_orig_ok;
++	atomic64_t dir_orig_fail;
++	atomic64_t dir_reply_attempts;
++	atomic64_t dir_reply_ok;
++	atomic64_t dir_reply_fail;
++	atomic64_t replace_cb_calls;
++	atomic64_t replace_cb_ok;
++	atomic64_t replace_cb_err[NF_FLOW_OFFLOAD_ERR_MAX];
++};
++
++static struct nf_flow_offload_stats nf_flow_stats;
++
++static enum nf_flow_offload_errno nf_flow_offload_errno_index(int err)
++{
++	switch (err) {
++	case -EOPNOTSUPP:
++		return NF_FLOW_OFFLOAD_ERR_EOPNOTSUPP;
++	case -ENOENT:
++		return NF_FLOW_OFFLOAD_ERR_ENOENT;
++	case -EEXIST:
++		return NF_FLOW_OFFLOAD_ERR_EEXIST;
++	case -EAGAIN:
++		return NF_FLOW_OFFLOAD_ERR_EAGAIN;
++	case -ENODEV:
++		return NF_FLOW_OFFLOAD_ERR_ENODEV;
++	case -ENOMEM:
++		return NF_FLOW_OFFLOAD_ERR_ENOMEM;
++	case -ENOSPC:
++		return NF_FLOW_OFFLOAD_ERR_ENOSPC;
++	case -EINVAL:
++		return NF_FLOW_OFFLOAD_ERR_EINVAL;
++	case -EIO:
++		return NF_FLOW_OFFLOAD_ERR_EIO;
++	case -EBUSY:
++		return NF_FLOW_OFFLOAD_ERR_EBUSY;
++	case -EOVERFLOW:
++		return NF_FLOW_OFFLOAD_ERR_EOVERFLOW;
++	case -EFAULT:
++		return NF_FLOW_OFFLOAD_ERR_EFAULT;
++	default:
++		return NF_FLOW_OFFLOAD_ERR_OTHER;
++	}
++}
+ 
+ struct flow_offload_work {
+ 	struct list_head	list;
+@@ -1006,12 +1112,16 @@ nf_flow_offload_rule_alloc(struct net *net,
+ 	int err = -ENOMEM;
+ 
+ 	flow_rule = kzalloc(sizeof(*flow_rule), GFP_KERNEL);
+-	if (!flow_rule)
++	if (!flow_rule) {
++		atomic64_inc(&nf_flow_stats.add_rule_alloc_mem_fail);
+ 		goto err_flow;
++	}
+ 
+ 	flow_rule->rule = flow_rule_alloc(NF_FLOW_RULE_ACTION_MAX);
+-	if (!flow_rule->rule)
++	if (!flow_rule->rule) {
++		atomic64_inc(&nf_flow_stats.add_rule_alloc_mem_fail);
+ 		goto err_flow_rule;
++	}
+ 
+ 	flow_rule->rule->match.dissector = &flow_rule->match.dissector;
+ 	flow_rule->rule->match.mask = &flow_rule->match.mask;
+@@ -1023,12 +1133,19 @@ nf_flow_offload_rule_alloc(struct net *net,
+ 		other_dst = other_tuple->dst_cache;
+ 
+ 	err = nf_flow_rule_match(&flow_rule->match, tuple, other_dst);
+-	if (err < 0)
++	if (err < 0) {
++		atomic64_inc(&nf_flow_stats.add_rule_match_fail[
++			nf_flow_offload_errno_index(err)]);
+ 		goto err_flow_match;
++	}
+ 
+ 	flow_rule->rule->action.num_entries = 0;
+-	if (flowtable->type->action(net, flow, dir, flow_rule) < 0)
++	err = flowtable->type->action(net, flow, dir, flow_rule);
++	if (err < 0) {
++		atomic64_inc(&nf_flow_stats.add_rule_action_fail[
++			nf_flow_offload_errno_index(err)]);
+ 		goto err_flow_match;
++	}
+ 
+ 	return flow_rule;
+ 
+@@ -1071,12 +1188,15 @@ static int nf_flow_offload_alloc(const struct flow_offload_work *offload,
+ 
+ 	flow_rule[0] = nf_flow_offload_rule_alloc(net, offload,
+ 						  FLOW_OFFLOAD_DIR_ORIGINAL);
+-	if (!flow_rule[0])
++	if (!flow_rule[0]) {
++		atomic64_inc(&nf_flow_stats.add_fail_rule_orig);
+ 		return -ENOMEM;
++	}
+ 
+ 	flow_rule[1] = nf_flow_offload_rule_alloc(net, offload,
+ 						  FLOW_OFFLOAD_DIR_REPLY);
+ 	if (!flow_rule[1]) {
++		atomic64_inc(&nf_flow_stats.add_fail_rule_reply);
+ 		__nf_flow_offload_destroy(flow_rule[0]);
+ 		return -ENOMEM;
+ 	}
+@@ -1120,6 +1240,14 @@ static int nf_flow_offload_tuple(struct nf_flowtable *flowtable,
+ 	list_for_each_entry(block_cb, block_cb_list, list) {
+ 		err = block_cb->cb(TC_SETUP_CLSFLOWER, &cls_flow,
+ 				   block_cb->cb_priv);
++		if (cmd == FLOW_CLS_REPLACE) {
++			atomic64_inc(&nf_flow_stats.replace_cb_calls);
++			if (err < 0)
++				atomic64_inc(&nf_flow_stats.replace_cb_err[
++					nf_flow_offload_errno_index(err)]);
++			else
++				atomic64_inc(&nf_flow_stats.replace_cb_ok);
++		}
+ 		if (err < 0)
+ 			continue;
+ 
+@@ -1137,11 +1265,27 @@ static int flow_offload_tuple_add(struct flow_offload_work *offload,
+ 				  struct nf_flow_rule *flow_rule,
+ 				  enum flow_offload_tuple_dir dir)
+ {
+-	return nf_flow_offload_tuple(offload->flowtable, offload->flow,
+-				     flow_rule, dir,
+-				     offload->flowtable->priority,
+-				     FLOW_CLS_REPLACE, NULL,
+-				     &offload->flowtable->flow_block.cb_list);
++	int count;
++
++	count = nf_flow_offload_tuple(offload->flowtable, offload->flow,
++				      flow_rule, dir,
++				      offload->flowtable->priority,
++				      FLOW_CLS_REPLACE, NULL,
++				      &offload->flowtable->flow_block.cb_list);
++	if (dir == FLOW_OFFLOAD_DIR_ORIGINAL) {
++		atomic64_inc(&nf_flow_stats.dir_orig_attempts);
++		if (count > 0)
++			atomic64_inc(&nf_flow_stats.dir_orig_ok);
++		else
++			atomic64_inc(&nf_flow_stats.dir_orig_fail);
++	} else {
++		atomic64_inc(&nf_flow_stats.dir_reply_attempts);
++		if (count > 0)
++			atomic64_inc(&nf_flow_stats.dir_reply_ok);
++		else
++			atomic64_inc(&nf_flow_stats.dir_reply_fail);
++	}
++	return count;
+ }
+ 
+ static void flow_offload_tuple_del(struct flow_offload_work *offload,
+@@ -1156,46 +1300,62 @@ static void flow_offload_tuple_del(struct flow_offload_work *offload,
+ static int flow_offload_rule_add(struct flow_offload_work *offload,
+ 				 struct nf_flow_rule *flow_rule[])
+ {
+-	int ok_count = 0;
+-
+-	ok_count += flow_offload_tuple_add(offload, flow_rule[0],
+-					   FLOW_OFFLOAD_DIR_ORIGINAL);
+-	if (test_bit(NF_FLOW_HW_BIDIRECTIONAL, &offload->flow->flags))
+-		ok_count += flow_offload_tuple_add(offload, flow_rule[1],
+-						   FLOW_OFFLOAD_DIR_REPLY);
+-	if (ok_count == 0)
++	bool bidirectional = test_bit(NF_FLOW_HW_BIDIRECTIONAL,
++				      &offload->flow->flags);
++	int orig_ok, reply_ok = 0;
++
++	orig_ok = flow_offload_tuple_add(offload, flow_rule[0],
++					 FLOW_OFFLOAD_DIR_ORIGINAL);
++	if (bidirectional)
++		reply_ok = flow_offload_tuple_add(offload, flow_rule[1],
++						  FLOW_OFFLOAD_DIR_REPLY);
++	if (!orig_ok && (!bidirectional || !reply_ok)) {
++		atomic64_inc(&nf_flow_stats.add_fail_no_callback);
+ 		return -ENOENT;
++	}
++	if (bidirectional && (!orig_ok || !reply_ok))
++		atomic64_inc(&nf_flow_stats.add_success_partial);
++	else
++		atomic64_inc(&nf_flow_stats.add_success_full);
+ 
+ 	return 0;
+ }
+ 
++static bool nf_flow_offload_has_tunnel(const struct flow_offload *flow)
++{
++	return flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.has_ppp_tun ||
++	       flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.has_ppp_tun ||
++	       flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.has_ip_tun ||
++	       flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.has_ip_tun;
++}
++
+ static void flow_offload_work_add(struct flow_offload_work *offload)
+ {
+ 	struct nf_flow_rule *flow_rule[FLOW_OFFLOAD_DIR_MAX];
+ 	int err;
+ 
+ 	if (nf_flow_neigh_changed(offload->flow)) {
++		atomic64_inc(&nf_flow_stats.add_neigh_changed);
+ 		flow_offload_teardown(offload->flow);
+ 		return;
+ 	}
+ 
+ 	err = nf_flow_offload_alloc(offload, flow_rule);
+ 	if (err < 0) {
+-		if (offload->flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.has_ppp_tun ||
+-		    offload->flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.has_ppp_tun ||
+-		    offload->flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.has_ip_tun ||
+-		    offload->flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.has_ip_tun)
++		atomic64_inc(&nf_flow_stats.add_fail_alloc);
++		if (nf_flow_offload_has_tunnel(offload->flow)) {
++			atomic64_inc(&nf_flow_stats.add_fail_alloc_tunnel);
+ 			flow_offload_teardown(offload->flow);
++		}
+ 		return;
+ 	}
+ 
+ 	err = flow_offload_rule_add(offload, flow_rule);
+ 	if (err < 0) {
+-		if (offload->flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.has_ppp_tun ||
+-		    offload->flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.has_ppp_tun ||
+-		    offload->flow->tuplehash[FLOW_OFFLOAD_DIR_ORIGINAL].tuple.has_ip_tun ||
+-		    offload->flow->tuplehash[FLOW_OFFLOAD_DIR_REPLY].tuple.has_ip_tun)
++		if (nf_flow_offload_has_tunnel(offload->flow)) {
++			atomic64_inc(&nf_flow_stats.add_fail_no_callback_tunnel);
+ 			flow_offload_teardown(offload->flow);
++		}
+ 		goto out;
+ 	}
+ 
+@@ -1288,7 +1448,8 @@ static void flow_offload_queue_work(struct flow_offload_work *offload)
+ 
+ 	if (offload->cmd == FLOW_CLS_REPLACE) {
+ 		NF_FLOW_TABLE_STAT_INC_ATOMIC(net, count_wq_add);
+-		queue_work(nf_flow_offload_add_wq, &offload->work);
++		if (!queue_work(nf_flow_offload_add_wq, &offload->work))
++			atomic64_inc(&nf_flow_stats.add_queue_fail);
+ 	} else if (offload->cmd == FLOW_CLS_DESTROY) {
+ 		NF_FLOW_TABLE_STAT_INC_ATOMIC(net, count_wq_del);
+ 		queue_work(nf_flow_offload_del_wq, &offload->work);
+@@ -1304,17 +1465,24 @@ nf_flow_offload_work_alloc(struct nf_flowtable *flowtable,
+ {
+ 	struct flow_offload_work *offload;
+ 
+-	if (test_and_set_bit(NF_FLOW_PENDING, &flow->flags))
++	if (test_and_set_bit(NF_FLOW_PENDING, &flow->flags)) {
++		if (cmd == FLOW_CLS_REPLACE)
++			atomic64_inc(&nf_flow_stats.add_skip_pending);
+ 		return NULL;
++	}
+ 
+ 	/* Recheck after acquiring ownership: hardware deletion is terminal. */
+ 	if (test_bit(NF_FLOW_HW_DYING, &flow->flags)) {
++		if (cmd == FLOW_CLS_REPLACE)
++			atomic64_inc(&nf_flow_stats.add_skip_hw_dying);
+ 		clear_bit_unlock(NF_FLOW_PENDING, &flow->flags);
+ 		return NULL;
+ 	}
+ 
+ 	offload = kmalloc(sizeof(struct flow_offload_work), GFP_ATOMIC);
+ 	if (!offload) {
++		if (cmd == FLOW_CLS_REPLACE)
++			atomic64_inc(&nf_flow_stats.add_work_alloc_fail);
+ 		clear_bit_unlock(NF_FLOW_PENDING, &flow->flags);
+ 		return NULL;
+ 	}
+@@ -1333,6 +1501,7 @@ void nf_flow_offload_add(struct nf_flowtable *flowtable,
+ {
+ 	struct flow_offload_work *offload;
+ 
++	atomic64_inc(&nf_flow_stats.add_requests);
+ 	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_REPLACE);
+ 	if (!offload)
+ 		return;
+@@ -1508,6 +1677,104 @@ int nf_flow_table_offload_setup(struct nf_flowtable *flowtable,
+ }
+ EXPORT_SYMBOL_GPL(nf_flow_table_offload_setup);
+ 
++static void nf_flow_offload_show_atomic(struct seq_file *m, const char *name,
++					atomic64_t *stat)
++{
++	seq_printf(m, "%s=%lld\n", name, (long long)atomic64_read(stat));
++}
++
++static void nf_flow_offload_show_errno_stats(struct seq_file *m,
++					     const char *name,
++					     atomic64_t *stats)
++{
++	s64 total = 0;
++	s64 value;
++	int i;
++
++	for (i = 0; i < NF_FLOW_OFFLOAD_ERR_MAX; i++)
++		total += atomic64_read(&stats[i]);
++	seq_printf(m, "%s=%lld\n", name, (long long)total);
++	for (i = 0; i < NF_FLOW_OFFLOAD_ERR_MAX; i++) {
++		value = atomic64_read(&stats[i]);
++		if (value)
++			seq_printf(m, "%s_reason[%s]=%lld\n", name,
++				   nf_flow_offload_errno_names[i],
++				   (long long)value);
++	}
++}
++
++static int nf_flow_offload_stats_show(struct seq_file *m, void *unused)
++{
++	nf_flow_offload_show_atomic(m, "add_requests",
++				    &nf_flow_stats.add_requests);
++	nf_flow_offload_show_atomic(m, "add_skip_pending",
++				    &nf_flow_stats.add_skip_pending);
++	nf_flow_offload_show_atomic(m, "add_skip_hw_dying",
++				    &nf_flow_stats.add_skip_hw_dying);
++	nf_flow_offload_show_atomic(m, "add_work_alloc_fail",
++				    &nf_flow_stats.add_work_alloc_fail);
++	nf_flow_offload_show_atomic(m, "add_queue_fail",
++				    &nf_flow_stats.add_queue_fail);
++	nf_flow_offload_show_atomic(m, "add_neigh_changed",
++				    &nf_flow_stats.add_neigh_changed);
++	nf_flow_offload_show_atomic(m, "add_fail_alloc",
++				    &nf_flow_stats.add_fail_alloc);
++	nf_flow_offload_show_atomic(m, "add_fail_alloc_tunnel",
++				    &nf_flow_stats.add_fail_alloc_tunnel);
++	nf_flow_offload_show_atomic(m, "add_fail_rule_orig",
++				    &nf_flow_stats.add_fail_rule_orig);
++	nf_flow_offload_show_atomic(m, "add_fail_rule_reply",
++				    &nf_flow_stats.add_fail_rule_reply);
++	nf_flow_offload_show_atomic(m, "add_rule_alloc_mem_fail",
++				    &nf_flow_stats.add_rule_alloc_mem_fail);
++	nf_flow_offload_show_errno_stats(m, "add_rule_match_fail",
++					 nf_flow_stats.add_rule_match_fail);
++	nf_flow_offload_show_errno_stats(m, "add_rule_action_fail",
++					 nf_flow_stats.add_rule_action_fail);
++	nf_flow_offload_show_atomic(m, "add_fail_no_callback",
++				    &nf_flow_stats.add_fail_no_callback);
++	nf_flow_offload_show_atomic(m, "add_fail_no_callback_tunnel",
++				    &nf_flow_stats.add_fail_no_callback_tunnel);
++	seq_printf(m, "add_software_fallback_events=%lld\n",
++		   (long long)(atomic64_read(&nf_flow_stats.add_fail_alloc) +
++			       atomic64_read(&nf_flow_stats.add_fail_no_callback)));
++	nf_flow_offload_show_atomic(m, "add_success_full",
++				    &nf_flow_stats.add_success_full);
++	nf_flow_offload_show_atomic(m, "add_success_partial",
++				    &nf_flow_stats.add_success_partial);
++	nf_flow_offload_show_atomic(m, "dir_orig_attempts",
++				    &nf_flow_stats.dir_orig_attempts);
++	nf_flow_offload_show_atomic(m, "dir_orig_ok",
++				    &nf_flow_stats.dir_orig_ok);
++	nf_flow_offload_show_atomic(m, "dir_orig_fail",
++				    &nf_flow_stats.dir_orig_fail);
++	nf_flow_offload_show_atomic(m, "dir_reply_attempts",
++				    &nf_flow_stats.dir_reply_attempts);
++	nf_flow_offload_show_atomic(m, "dir_reply_ok",
++				    &nf_flow_stats.dir_reply_ok);
++	nf_flow_offload_show_atomic(m, "dir_reply_fail",
++				    &nf_flow_stats.dir_reply_fail);
++	nf_flow_offload_show_atomic(m, "replace_cb_calls",
++				    &nf_flow_stats.replace_cb_calls);
++	nf_flow_offload_show_atomic(m, "replace_cb_ok",
++				    &nf_flow_stats.replace_cb_ok);
++	nf_flow_offload_show_errno_stats(m, "replace_cb_err",
++					 nf_flow_stats.replace_cb_err);
++	return 0;
++}
++
++static int nf_flow_offload_stats_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, nf_flow_offload_stats_show, NULL);
++}
++
++static const struct proc_ops nf_flow_offload_stats_pops = {
++	.proc_open = nf_flow_offload_stats_open,
++	.proc_read = seq_read,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++
+ int nf_flow_table_offload_init(void)
+ {
+ 	nf_flow_offload_add_wq  = alloc_workqueue("nf_ft_offload_add",
+@@ -1525,6 +1792,12 @@ int nf_flow_table_offload_init(void)
+ 	if (!nf_flow_offload_stats_wq)
+ 		goto err_stats_wq;
+ 
++	nf_flow_stats_proc = proc_create("nf_flow_offload_stats", 0400,
++					 init_net.proc_net,
++					 &nf_flow_offload_stats_pops);
++	if (!nf_flow_stats_proc)
++		pr_warn("nf_flow_table_offload: failed to create stats proc entry\n");
++
+ 	return 0;
+ 
+ err_stats_wq:
+@@ -1536,6 +1809,10 @@ err_del_wq:
+ 
+ void nf_flow_table_offload_exit(void)
+ {
++	if (nf_flow_stats_proc) {
++		remove_proc_entry("nf_flow_offload_stats", init_net.proc_net);
++		nf_flow_stats_proc = NULL;
++	}
+ 	destroy_workqueue(nf_flow_offload_add_wq);
+ 	destroy_workqueue(nf_flow_offload_del_wq);
+ 	destroy_workqueue(nf_flow_offload_stats_wq);
