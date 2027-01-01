@@ -3509,10 +3509,14 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	    !netif_carrier_ok(data->input->netdev) ||
 	    !netif_carrier_ok(data->output->netdev))
 		return -EAGAIN;
-	if (cookie && rtl_fe_flow_find(fe, cookie)) {
-		RTL_FE_TEST_EEXIST(fe, data, cookie, 0, 0, 0,
-				   RTL_FE_TEST_EEXIST_COOKIE, -EEXIST);
-		return -EEXIST;
+	if (cookie) {
+		struct rtl_fe_flow *existing = rtl_fe_flow_find(fe, cookie);
+
+		if (existing) {
+			RTL_FE_TEST_EEXIST(fe, data, existing, cookie, 0, 0, 0,
+					   RTL_FE_TEST_EEXIST_COOKIE, -EEXIST);
+			return -EEXIST;
+		}
 	}
 	if (data->tunnel_type &&
 	    (data->kind == RTL_FE_RULE_BRIDGE ||
@@ -3526,8 +3530,9 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 		if (!test_bit(index, fe->hashes))
 			continue;
 		if (((__le32 *)fe->memory)[index] == cpu_to_le32(crc32)) {
-			RTL_FE_TEST_EEXIST(fe, data, cookie, index, crc32, crc16,
-					   RTL_FE_TEST_EEXIST_HASH_CRC, -EEXIST);
+			RTL_FE_TEST_EEXIST(fe, data, NULL, cookie, index, crc32,
+					   crc16, RTL_FE_TEST_EEXIST_HASH_CRC,
+					   -EEXIST);
 			return -EEXIST;
 		}
 	}
@@ -3547,6 +3552,9 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	flow->mcast_hw_index = RTL_FE_MCAST_NONE;
 	flow->cookie = cookie ?: (unsigned long)flow;
 	flow->gen = atomic64_inc_return(&fe->flow_gen);
+#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
+	flow->created_jiffies = jiffies;
+#endif
 	flow->hash_index = index;
 	flow->crc16 = crc16;
 	flow->kind = data->kind;
@@ -3567,8 +3575,8 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	__set_bit(index, fe->hashes);
 	ret = rhashtable_insert_fast(&fe->cookies, &flow->node, rtl_fe_flow_params);
 	if (ret) {
-		RTL_FE_TEST_EEXIST(fe, data, flow->cookie, index, crc32, crc16,
-				   RTL_FE_TEST_EEXIST_RHASHTABLE, ret);
+		RTL_FE_TEST_EEXIST(fe, data, NULL, flow->cookie, index, crc32,
+				   crc16, RTL_FE_TEST_EEXIST_RHASHTABLE, ret);
 		__clear_bit(index, fe->hashes);
 		kfree(flow);
 		return ret;
@@ -3846,10 +3854,6 @@ static int rtl_fe_stats(struct rtl_fe *fe, struct rtl_fe_flow *flow,
 	return 0;
 }
 
-struct rtl_fe_binding {
-	struct rtl_fe_port *port;
-};
-
 static const char * const rtl_fe_offload_errno_names[RTL_FE_OFFLOAD_ERR_MAX] = {
 	[RTL_FE_OFFLOAD_ERR_EOPNOTSUPP] = "EOPNOTSUPP",
 	[RTL_FE_OFFLOAD_ERR_ENOENT] = "ENOENT",
@@ -4004,6 +4008,7 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 		rcu_read_unlock();
 		if (!owned) {
 			atomic64_inc(&fe->offload_stats.destroy_skip_lookup);
+			RTL_FE_TEST_DESTROY_SKIP(fe, flow != NULL);
 			RTL_FE_TEST_STAGE(tstage,
 					  RTL_FE_TEST_STAGE_DESTROY_LOOKUP);
 			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, -ENOENT);
@@ -4045,6 +4050,7 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 		flow = rtl_fe_flow_find(fe, cls->cookie);
 		if (!flow || flow->input != port) {
 			atomic64_inc(&fe->offload_stats.destroy_skip_lookup);
+			RTL_FE_TEST_DESTROY_SKIP(fe, flow != NULL);
 			RTL_FE_TEST_STAGE(tstage,
 					  RTL_FE_TEST_STAGE_DESTROY_LOOKUP);
 			ret = -ENOENT;
@@ -4115,6 +4121,9 @@ static int rtl_fe_flush_binding_locked(struct rtl_fe *fe,
 {
 	struct rtl_fe_flow *flow, *next;
 	int err, ret = 0;
+#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
+	unsigned int deleted = 0;
+#endif
 
 	RTL_FE_TEST_MARK(fe, "flush_binding_enter port=%u binding=%px",
 			 port ? port->source : 0, binding);
@@ -4127,11 +4136,17 @@ static int rtl_fe_flush_binding_locked(struct rtl_fe *fe,
 			       (flow->input != port && flow->output != port)))
 			continue;
 		err = rtl_fe_delete(fe, flow);
-		if (err && !ret)
+		if (!err) {
+#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
+			deleted++;
+#endif
+		} else if (!ret) {
 			ret = err;
+		}
 		cond_resched();
 	}
 	RTL_FE_TEST_MARK(fe, "flush_binding_exit ret=%d", ret);
+	RTL_FE_TEST_BINDING_FLUSH(fe, port, binding, deleted, ret);
 	return ret;
 }
 
@@ -4155,6 +4170,7 @@ static void rtl_fe_block_release(void *priv)
 	rtl_fe_collect_ports(fe);
 	RTL_FE_TEST_MARK(fe, "block_release_unlock ret=%d error=%d",
 			 ret, fe->error);
+	RTL_FE_TEST_BLOCK_RELEASE(fe, port, binding, ret);
 	mutex_unlock(&fe->lock);
 	kfree(binding);
 }
@@ -4242,6 +4258,7 @@ int rtl_fe_setup_tc(struct rtl_fe *fe, struct net_device *netdev,
 				break;
 			}
 			binding->port = port;
+			RTL_FE_TEST_BINDING_INIT(fe, binding);
 			cb = flow_block_cb_alloc(rtl_fe_block_cb, port, binding,
 						 rtl_fe_block_release);
 			if (IS_ERR(cb)) {

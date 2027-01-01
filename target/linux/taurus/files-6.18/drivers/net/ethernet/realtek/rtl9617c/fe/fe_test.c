@@ -103,6 +103,7 @@ void rtl_fe_test_state_init(struct rtl_fe *fe)
 	spin_lock_init(&fe->test.lock);
 	fe->test.fe = fe;
 	fe->test.last_tunnel_index = -1;
+	atomic64_set(&fe->test.binding_seq, 0);
 	fe->test.initialized = true;
 }
 
@@ -624,6 +625,7 @@ rtl_fe_test_eexist_source_names[RTL_FE_TEST_EEXIST_SRC_MAX] = {
 };
 
 void rtl_fe_test_eexist(struct rtl_fe *fe, const struct rtl_fe_rule *data,
+			const struct rtl_fe_flow *existing,
 			unsigned long cookie, unsigned int hash_index,
 			u32 crc32, u16 crc16,
 			enum rtl_fe_test_eexist_source source, int err)
@@ -651,6 +653,22 @@ void rtl_fe_test_eexist(struct rtl_fe *fe, const struct rtl_fe_rule *data,
 	entry->hash_index = hash_index;
 	entry->source_type = (u8)source;
 	entry->err = err;
+	if (existing) {
+		entry->existing_cookie = existing->cookie;
+		entry->existing_owner_cookie = existing->owner_cookie;
+		entry->existing_gen = existing->gen;
+		entry->existing_jiffies = existing->created_jiffies;
+		entry->existing_age_jiffies =
+			jiffies - existing->created_jiffies;
+		entry->existing_deleting = existing->deleting;
+		entry->existing_hashed = existing->hashed;
+		if (existing->input)
+			entry->existing_input_source = existing->input->source;
+		if (existing->output)
+			entry->existing_output_source = existing->output->source;
+		if (existing->binding)
+			entry->existing_binding_id = existing->binding->test_id;
+	}
 	if (data) {
 		entry->kind = (u8)data->kind;
 		entry->proto = data->key.protocol;
@@ -663,6 +681,12 @@ void rtl_fe_test_eexist(struct rtl_fe *fe, const struct rtl_fe_rule *data,
 		memcpy(entry->source, data->key.source, sizeof(entry->source));
 		memcpy(entry->destination, data->key.destination,
 		       sizeof(entry->destination));
+		if (data->input)
+			entry->request_input_source = data->input->source;
+		if (data->output)
+			entry->request_output_source = data->output->source;
+		if (data->binding)
+			entry->request_binding_id = data->binding->test_id;
 	}
 	fe->test.eexist_head = (idx + 1) % RTL_FE_TEST_EEXIST_RING;
 	if (fe->test.eexist_count < RTL_FE_TEST_EEXIST_RING)
@@ -701,13 +725,20 @@ static int rtl_fe_test_eexist_show(struct seq_file *s, void *unused)
 			      rtl_fe_test_eexist_source_names[e.source_type] :
 			      "unknown";
 		seq_printf(s,
-			   "seq=%llu source=%s cookie=0x%016llx jiffies=%llu kind=%u proto=%u sport=%u dport=%u src=%08x:%08x:%08x:%08x dst=%08x:%08x:%08x:%08x index=%u crc32=0x%08x crc16=0x%04x llid=%u ingress=%u profile=%u mask=%u errno=%d\n",
+			   "seq=%llu source=%s cookie=0x%016llx jiffies=%llu kind=%u proto=%u sport=%u dport=%u src=%08x:%08x:%08x:%08x dst=%08x:%08x:%08x:%08x index=%u crc32=0x%08x crc16=0x%04x llid=%u ingress=%u profile=%u mask=%u errno=%d existing_cookie=0x%016llx existing_owner_cookie=0x%016llx existing_gen=%llu existing_jiffies=%llu existing_age=%llu existing_input=%u existing_output=%u existing_binding_id=%llu existing_deleting=%u existing_hashed=%u request_input=%u request_output=%u request_binding_id=%llu\n",
 			   e.seq, source_name, e.cookie, e.jiffies, e.kind,
 			   e.proto, e.sport, e.dport, e.source[0], e.source[1],
 			   e.source[2], e.source[3], e.destination[0],
 			   e.destination[1], e.destination[2],
 			   e.destination[3], e.hash_index, e.crc32, e.crc16,
-			   e.llid, e.ingress, e.profile, e.mask, e.err);
+			   e.llid, e.ingress, e.profile, e.mask, e.err,
+			   e.existing_cookie, e.existing_owner_cookie,
+			   e.existing_gen, e.existing_jiffies,
+			   e.existing_age_jiffies, e.existing_input_source,
+			   e.existing_output_source, e.existing_binding_id,
+			   e.existing_deleting, e.existing_hashed,
+			   e.request_input_source, e.request_output_source,
+			   e.request_binding_id);
 	}
 	return 0;
 }
@@ -750,6 +781,125 @@ static const struct file_operations rtl_fe_test_eexist_fops = {
 	.open = rtl_fe_test_eexist_open,
 	.read = seq_read,
 	.write = rtl_fe_test_eexist_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
+/* --- binding and destroy lifecycle summaries --- */
+
+void rtl_fe_test_binding_init(struct rtl_fe *fe,
+			      struct rtl_fe_binding *binding)
+{
+	if (!fe || !binding || !fe->test.initialized)
+		return;
+	binding->test_id = atomic64_inc_return(&fe->test.binding_seq);
+	binding->created_jiffies = jiffies;
+}
+
+void rtl_fe_test_binding_flush(struct rtl_fe *fe, struct rtl_fe_port *port,
+			       struct rtl_fe_binding *binding,
+			       unsigned int deleted, int ret)
+{
+	unsigned long flags;
+
+	if (!fe || !fe->test.initialized)
+		return;
+	atomic64_inc(&fe->test.binding_flush_calls);
+	atomic64_add(deleted, &fe->test.binding_flush_deleted);
+	if (ret)
+		atomic64_inc(&fe->test.binding_flush_fail);
+	spin_lock_irqsave(&fe->test.lock, flags);
+	fe->test.binding_flush_last_jiffies = jiffies;
+	fe->test.binding_flush_last_port = port ? port->source : 0;
+	fe->test.binding_flush_last_binding_id = binding ? binding->test_id : 0;
+	fe->test.binding_flush_last_deleted = deleted;
+	fe->test.binding_flush_last_ret = ret;
+	spin_unlock_irqrestore(&fe->test.lock, flags);
+}
+
+void rtl_fe_test_block_release(struct rtl_fe *fe, struct rtl_fe_port *port,
+			       struct rtl_fe_binding *binding, int ret)
+{
+	unsigned long flags;
+
+	if (!fe || !fe->test.initialized)
+		return;
+	atomic64_inc(&fe->test.binding_release_calls);
+	if (ret)
+		atomic64_inc(&fe->test.binding_release_fail);
+	spin_lock_irqsave(&fe->test.lock, flags);
+	fe->test.binding_release_last_jiffies = jiffies;
+	fe->test.binding_release_last_port = port ? port->source : 0;
+	fe->test.binding_release_last_binding_id =
+		binding ? binding->test_id : 0;
+	fe->test.binding_release_last_ret = ret;
+	spin_unlock_irqrestore(&fe->test.lock, flags);
+}
+
+void rtl_fe_test_destroy_skip(struct rtl_fe *fe, bool found)
+{
+	if (!fe || !fe->test.initialized)
+		return;
+	if (found)
+		atomic64_inc(&fe->test.destroy_skip_found_other_owner);
+	else
+		atomic64_inc(&fe->test.destroy_skip_not_found);
+}
+
+static int rtl_fe_test_lifecycle_show(struct seq_file *s, void *unused)
+{
+	struct rtl_fe *fe = s->private;
+	unsigned long flags;
+	u64 flush_jiffies, release_jiffies;
+	u64 flush_binding_id, release_binding_id;
+	u32 flush_port, release_port, flush_deleted;
+	int flush_ret, release_ret;
+
+	if (!fe || !fe->test.initialized)
+		return -ENODEV;
+
+	spin_lock_irqsave(&fe->test.lock, flags);
+	flush_jiffies = fe->test.binding_flush_last_jiffies;
+	release_jiffies = fe->test.binding_release_last_jiffies;
+	flush_binding_id = fe->test.binding_flush_last_binding_id;
+	release_binding_id = fe->test.binding_release_last_binding_id;
+	flush_port = fe->test.binding_flush_last_port;
+	release_port = fe->test.binding_release_last_port;
+	flush_deleted = fe->test.binding_flush_last_deleted;
+	flush_ret = fe->test.binding_flush_last_ret;
+	release_ret = fe->test.binding_release_last_ret;
+	spin_unlock_irqrestore(&fe->test.lock, flags);
+
+	seq_printf(s,
+		   "binding_seq=%lld binding_flush_calls=%lld binding_flush_fail=%lld binding_flush_deleted=%lld binding_flush_last_jiffies=%llu binding_flush_last_port=%u binding_flush_last_binding_id=%llu binding_flush_last_deleted=%u binding_flush_last_ret=%d binding_release_calls=%lld binding_release_fail=%lld binding_release_last_jiffies=%llu binding_release_last_port=%u binding_release_last_binding_id=%llu binding_release_last_ret=%d destroy_skip_found_other_owner=%lld destroy_skip_not_found=%lld\n",
+		   (long long)atomic64_read(&fe->test.binding_seq),
+		   (long long)atomic64_read(&fe->test.binding_flush_calls),
+		   (long long)atomic64_read(&fe->test.binding_flush_fail),
+		   (long long)atomic64_read(&fe->test.binding_flush_deleted),
+		   flush_jiffies, flush_port, flush_binding_id, flush_deleted,
+		   flush_ret,
+		   (long long)atomic64_read(&fe->test.binding_release_calls),
+		   (long long)atomic64_read(&fe->test.binding_release_fail),
+		   release_jiffies, release_port, release_binding_id,
+		   release_ret,
+		   (long long)atomic64_read(
+			   &fe->test.destroy_skip_found_other_owner),
+		   (long long)atomic64_read(
+			   &fe->test.destroy_skip_not_found));
+	return 0;
+}
+
+static int rtl_fe_test_lifecycle_open(struct inode *inode,
+				      struct file *file)
+{
+	return single_open(file, rtl_fe_test_lifecycle_show,
+			   inode->i_private);
+}
+
+static const struct file_operations rtl_fe_test_lifecycle_fops = {
+	.owner = THIS_MODULE,
+	.open = rtl_fe_test_lifecycle_open,
+	.read = seq_read,
 	.llseek = seq_lseek,
 	.release = single_release,
 };
@@ -1106,6 +1256,8 @@ void rtl_fe_test_debugfs_init(struct rtl_fe *fe)
 			    &rtl_fe_test_errors_fops);
 	debugfs_create_file("eexist", 0600, fe->debugfs, fe,
 			    &rtl_fe_test_eexist_fops);
+	debugfs_create_file("lifecycle", 0400, fe->debugfs, fe,
+			    &rtl_fe_test_lifecycle_fops);
 	debugfs_create_file("marks", 0600, fe->debugfs, fe,
 			    &rtl_fe_test_marks_fops);
 	debugfs_create_file("test", 0600, fe->debugfs, fe,

@@ -1,0 +1,562 @@
+Subject: [PATCH] netfilter: flowtable: add test-only offload lifecycle diagnostics
+
+Add test-only diagnostics to distinguish initial hardware add from refresh
+requests and to record bounded failure metadata without tuples or payloads.
+All new code is gated behind CONFIG_RTL9617C_TEST_FAILPOINTS; the diagnostic
+ring defaults to disabled, is bounded, and is exposed root-only at
+/proc/net/nf_flow_offload_test mode 0600.
+
+---
+diff --git a/include/net/netfilter/nf_flow_table.h b/include/net/netfilter/nf_flow_table.h
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -359,6 +359,8 @@
+ 
+ void nf_flow_offload_add(struct nf_flowtable *flowtable,
+ 			 struct flow_offload *flow);
++void nf_flow_offload_add_refresh(struct nf_flowtable *flowtable,
++				 struct flow_offload *flow);
+ void nf_flow_offload_del(struct nf_flowtable *flowtable,
+ 			 struct flow_offload *flow);
+ void nf_flow_offload_stats(struct nf_flowtable *flowtable,
+diff --git a/net/netfilter/nf_flow_table_core.c b/net/netfilter/nf_flow_table_core.c
+index a2d3655..bd208f6 100644
+--- a/net/netfilter/nf_flow_table_core.c
++++ b/net/netfilter/nf_flow_table_core.c
+@@ -421,7 +421,11 @@ void flow_offload_refresh(struct nf_flowtable *flow_table,
+ 	    test_bit(NF_FLOW_HW_DYING, &flow->flags))
+ 		return;
+ 
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++	nf_flow_offload_add_refresh(flow_table, flow);
++#else
+ 	nf_flow_offload_add(flow_table, flow);
++#endif
+ }
+ EXPORT_SYMBOL_GPL(flow_offload_refresh);
+ 
+diff --git a/net/netfilter/nf_flow_table_offload.c b/net/netfilter/nf_flow_table_offload.c
+index 38416be..4b1a264 100644
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1,5 +1,6 @@
+ #include <linux/atomic.h>
+ #include <linux/errno.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/init.h>
+ #include <linux/module.h>
+@@ -9,7 +10,10 @@
+ #include <linux/netdevice.h>
+ #include <linux/ppp_defs.h>
+ #include <linux/seq_file.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
+ #include <linux/tc_act/tc_csum.h>
++#include <linux/uaccess.h>
+ #include <net/flow_offload.h>
+ #include <net/net_namespace.h>
+ #include <net/netfilter/nf_flow_table.h>
+@@ -131,9 +135,76 @@ struct flow_offload_work {
+ 	enum flow_cls_command	cmd;
+ 	struct nf_flowtable	*flowtable;
+ 	struct flow_offload	*flow;
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++	bool			refresh;
++#endif
+ 	struct work_struct	work;
+ };
+ 
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++struct nf_flow_offload_test_stats {
++	atomic64_t refresh_requests;
++	atomic64_t refresh_skip_pending;
++	atomic64_t refresh_skip_hw_dying;
++	atomic64_t refresh_work_alloc_fail;
++	atomic64_t refresh_queue_fail;
++	atomic64_t refresh_neigh_changed;
++	atomic64_t refresh_fail_alloc;
++	atomic64_t refresh_fail_no_callback;
++	atomic64_t refresh_success_full;
++	atomic64_t refresh_success_partial;
++};
++
++#define NF_FLOW_OFFLOAD_TEST_RING_SIZE	128
++
++struct nf_flow_offload_test_entry {
++	u64 seq;
++	u64 jiffies;
++	unsigned long cookie;
++	int err;
++	u8 dir;
++	u8 origin;
++};
++
++static struct nf_flow_offload_test_stats nf_flow_offload_test_stats;
++static DEFINE_SPINLOCK(nf_flow_offload_test_lock);
++static struct nf_flow_offload_test_entry
++	nf_flow_offload_test_ring[NF_FLOW_OFFLOAD_TEST_RING_SIZE];
++static u32 nf_flow_offload_test_head;
++static u32 nf_flow_offload_test_count;
++static u64 nf_flow_offload_test_seq;
++static bool nf_flow_offload_test_enabled;
++static struct proc_dir_entry *nf_flow_offload_test_proc;
++
++static void
++nf_flow_offload_test_record(const struct flow_offload_work *offload,
++			    enum flow_offload_tuple_dir dir, int err)
++{
++	struct nf_flow_offload_test_entry *entry;
++	unsigned long flags;
++	u32 idx;
++
++	if (!READ_ONCE(nf_flow_offload_test_enabled))
++		return;
++	spin_lock_irqsave(&nf_flow_offload_test_lock, flags);
++	idx = nf_flow_offload_test_head;
++	entry = &nf_flow_offload_test_ring[idx];
++	memset(entry, 0, sizeof(*entry));
++	entry->seq = ++nf_flow_offload_test_seq;
++	entry->jiffies = get_jiffies_64();
++	entry->cookie = (unsigned long)&offload->flow->tuplehash[dir].tuple;
++	entry->err = err;
++	entry->dir = (u8)dir;
++	entry->origin = offload->refresh ? 1 : 0;
++	nf_flow_offload_test_head = (idx + 1) % NF_FLOW_OFFLOAD_TEST_RING_SIZE;
++	if (nf_flow_offload_test_count < NF_FLOW_OFFLOAD_TEST_RING_SIZE)
++		nf_flow_offload_test_count++;
++	spin_unlock_irqrestore(&nf_flow_offload_test_lock, flags);
++}
++#else
++#define nf_flow_offload_test_record(offload, dir, err) do { } while (0)
++#endif
++
+ #define NF_FLOW_DISSECTOR(__match, __type, __field)	\
+ 	(__match)->dissector.offset[__type] =		\
+ 		offsetof(struct nf_flow_key, __field)
+@@ -1207,12 +1278,16 @@ static int nf_flow_offload_tuple(struct nf_flowtable *flowtable,
+ 				 enum flow_offload_tuple_dir dir,
+ 				 int priority, int cmd,
+ 				 struct flow_stats *stats,
+-				 struct list_head *block_cb_list)
++				 struct list_head *block_cb_list,
++				 int *diag_err)
+ {
+ 	struct flow_cls_offload cls_flow = {};
+ 	struct netlink_ext_ack extack = {};
+ 	struct flow_block_cb *block_cb;
+ 	__be16 proto = ETH_P_ALL;
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++	int diag_last_err = 0;
++#endif
+ 	int err, i = 0;
+ 
+ 	nf_flow_offload_init(&cls_flow, proto, priority, cmd,
+@@ -1232,13 +1307,23 @@ static int nf_flow_offload_tuple(struct nf_flowtable *flowtable,
+ 			else
+ 				atomic64_inc(&nf_flow_stats.replace_cb_ok);
+ 		}
+-		if (err < 0)
++		if (err < 0) {
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++			if (diag_err &&
++			    (err != -EOPNOTSUPP || !diag_last_err))
++				diag_last_err = err;
++#endif
+ 			continue;
++		}
+ 
+ 		i++;
+ 	}
+ 	up_read(&flowtable->flow_block_lock);
+ 
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++	if (diag_err)
++		*diag_err = diag_last_err;
++#endif
+ 	if (cmd == FLOW_CLS_STATS)
+ 		memcpy(stats, &cls_flow.stats, sizeof(*stats));
+ 
+@@ -1249,13 +1334,25 @@ static int flow_offload_tuple_add(struct flow_offload_work *offload,
+ 				  struct nf_flow_rule *flow_rule,
+ 				  enum flow_offload_tuple_dir dir)
+ {
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++	int diag_err = 0;
++#endif
+ 	int count;
+ 
+ 	count = nf_flow_offload_tuple(offload->flowtable, offload->flow,
+ 				      flow_rule, dir,
+ 				      offload->flowtable->priority,
+ 				      FLOW_CLS_REPLACE, NULL,
+-				      &offload->flowtable->flow_block.cb_list);
++				      &offload->flowtable->flow_block.cb_list,
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++				      &diag_err);
++#else
++				      NULL);
++#endif
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++	if (diag_err && diag_err != -EOPNOTSUPP)
++		nf_flow_offload_test_record(offload, dir, diag_err);
++#endif
+ 	if (dir == FLOW_OFFLOAD_DIR_ORIGINAL) {
+ 		atomic64_inc(&nf_flow_stats.dir_orig_attempts);
+ 		if (count > 0)
+@@ -1278,7 +1375,7 @@ static void flow_offload_tuple_del(struct flow_offload_work *offload,
+ 	nf_flow_offload_tuple(offload->flowtable, offload->flow, NULL, dir,
+ 			      offload->flowtable->priority,
+ 			      FLOW_CLS_DESTROY, NULL,
+-			      &offload->flowtable->flow_block.cb_list);
++			      &offload->flowtable->flow_block.cb_list, NULL);
+ }
+ 
+ static int flow_offload_rule_add(struct flow_offload_work *offload,
+@@ -1295,12 +1392,28 @@ static int flow_offload_rule_add(struct flow_offload_work *offload,
+ 						  FLOW_OFFLOAD_DIR_REPLY);
+ 	if (!orig_ok && (!bidirectional || !reply_ok)) {
+ 		atomic64_inc(&nf_flow_stats.add_fail_no_callback);
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++		if (offload->refresh)
++			atomic64_inc(
++			    &nf_flow_offload_test_stats.refresh_fail_no_callback);
++#endif
+ 		return -ENOENT;
+ 	}
+-	if (bidirectional && (!orig_ok || !reply_ok))
++	if (bidirectional && (!orig_ok || !reply_ok)) {
+ 		atomic64_inc(&nf_flow_stats.add_success_partial);
+-	else
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++		if (offload->refresh)
++			atomic64_inc(
++			    &nf_flow_offload_test_stats.refresh_success_partial);
++#endif
++	} else {
+ 		atomic64_inc(&nf_flow_stats.add_success_full);
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++		if (offload->refresh)
++			atomic64_inc(
++			    &nf_flow_offload_test_stats.refresh_success_full);
++#endif
++	}
+ 
+ 	return 0;
+ }
+@@ -1320,6 +1433,11 @@ static void flow_offload_work_add(struct flow_offload_work *offload)
+ 
+ 	if (nf_flow_neigh_changed(offload->flow)) {
+ 		atomic64_inc(&nf_flow_stats.add_neigh_changed);
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++		if (offload->refresh)
++			atomic64_inc(
++			    &nf_flow_offload_test_stats.refresh_neigh_changed);
++#endif
+ 		flow_offload_teardown(offload->flow);
+ 		return;
+ 	}
+@@ -1327,6 +1445,11 @@ static void flow_offload_work_add(struct flow_offload_work *offload)
+ 	err = nf_flow_offload_alloc(offload, flow_rule);
+ 	if (err < 0) {
+ 		atomic64_inc(&nf_flow_stats.add_fail_alloc);
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++		if (offload->refresh)
++			atomic64_inc(
++			    &nf_flow_offload_test_stats.refresh_fail_alloc);
++#endif
+ 		if (nf_flow_offload_has_tunnel(offload->flow)) {
+ 			atomic64_inc(&nf_flow_stats.add_fail_alloc_tunnel);
+ 			flow_offload_teardown(offload->flow);
+@@ -1365,7 +1488,7 @@ static void flow_offload_tuple_stats(struct flow_offload_work *offload,
+ 	nf_flow_offload_tuple(offload->flowtable, offload->flow, NULL, dir,
+ 			      offload->flowtable->priority,
+ 			      FLOW_CLS_STATS, stats,
+-			      &offload->flowtable->flow_block.cb_list);
++			      &offload->flowtable->flow_block.cb_list, NULL);
+ }
+ 
+ static void flow_offload_work_stats(struct flow_offload_work *offload)
+@@ -1432,8 +1555,14 @@ static void flow_offload_queue_work(struct flow_offload_work *offload)
+ 
+ 	if (offload->cmd == FLOW_CLS_REPLACE) {
+ 		NF_FLOW_TABLE_STAT_INC_ATOMIC(net, count_wq_add);
+-		if (!queue_work(nf_flow_offload_add_wq, &offload->work))
++		if (!queue_work(nf_flow_offload_add_wq, &offload->work)) {
+ 			atomic64_inc(&nf_flow_stats.add_queue_fail);
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++			if (offload->refresh)
++				atomic64_inc(
++				    &nf_flow_offload_test_stats.refresh_queue_fail);
++#endif
++		}
+ 	} else if (offload->cmd == FLOW_CLS_DESTROY) {
+ 		NF_FLOW_TABLE_STAT_INC_ATOMIC(net, count_wq_del);
+ 		queue_work(nf_flow_offload_del_wq, &offload->work);
+@@ -1445,28 +1574,47 @@ static void flow_offload_queue_work(struct flow_offload_work *offload)
+ 
+ static struct flow_offload_work *
+ nf_flow_offload_work_alloc(struct nf_flowtable *flowtable,
+-			   struct flow_offload *flow, unsigned int cmd)
++			   struct flow_offload *flow, unsigned int cmd,
++			   bool refresh)
+ {
+ 	struct flow_offload_work *offload;
+ 
+ 	if (test_and_set_bit(NF_FLOW_PENDING, &flow->flags)) {
+-		if (cmd == FLOW_CLS_REPLACE)
++		if (cmd == FLOW_CLS_REPLACE) {
+ 			atomic64_inc(&nf_flow_stats.add_skip_pending);
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++			if (refresh)
++				atomic64_inc(
++				    &nf_flow_offload_test_stats.refresh_skip_pending);
++#endif
++		}
+ 		return NULL;
+ 	}
+ 
+ 	/* Recheck after acquiring ownership: hardware deletion is terminal. */
+ 	if (test_bit(NF_FLOW_HW_DYING, &flow->flags)) {
+-		if (cmd == FLOW_CLS_REPLACE)
++		if (cmd == FLOW_CLS_REPLACE) {
+ 			atomic64_inc(&nf_flow_stats.add_skip_hw_dying);
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++			if (refresh)
++				atomic64_inc(
++				    &nf_flow_offload_test_stats.refresh_skip_hw_dying);
++#endif
++		}
+ 		clear_bit_unlock(NF_FLOW_PENDING, &flow->flags);
+ 		return NULL;
+ 	}
+ 
+ 	offload = kmalloc(sizeof(struct flow_offload_work), GFP_ATOMIC);
+ 	if (!offload) {
+-		if (cmd == FLOW_CLS_REPLACE)
++		if (cmd == FLOW_CLS_REPLACE) {
+ 			atomic64_inc(&nf_flow_stats.add_work_alloc_fail);
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++			if (refresh)
++				atomic64_inc(
++				    &nf_flow_offload_test_stats.refresh_work_alloc_fail);
++#endif
++		}
+ 		clear_bit_unlock(NF_FLOW_PENDING, &flow->flags);
+ 		return NULL;
+ 	}
+@@ -1474,6 +1622,11 @@ nf_flow_offload_work_alloc(struct nf_flowtable *flowtable,
+ 	offload->cmd = cmd;
+ 	offload->flow = flow;
+ 	offload->flowtable = flowtable;
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++	offload->refresh = refresh;
++#else
++	(void)refresh;
++#endif
+ 	INIT_WORK(&offload->work, flow_offload_work_handler);
+ 
+ 	return offload;
+@@ -1486,19 +1639,39 @@ void nf_flow_offload_add(struct nf_flowtable *flowtable,
+ 	struct flow_offload_work *offload;
+ 
+ 	atomic64_inc(&nf_flow_stats.add_requests);
+-	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_REPLACE);
++	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_REPLACE,
++					     false);
++	if (!offload)
++		return;
++
++	flow_offload_queue_work(offload);
++}
++
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++void nf_flow_offload_add_refresh(struct nf_flowtable *flowtable,
++				 struct flow_offload *flow)
++{
++	struct flow_offload_work *offload;
++
++	atomic64_inc(&nf_flow_stats.add_requests);
++	atomic64_inc(&nf_flow_offload_test_stats.refresh_requests);
++	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_REPLACE,
++					     true);
+ 	if (!offload)
+ 		return;
+ 
+ 	flow_offload_queue_work(offload);
+ }
++EXPORT_SYMBOL_GPL(nf_flow_offload_add_refresh);
++#endif
+ 
+ void nf_flow_offload_del(struct nf_flowtable *flowtable,
+ 			 struct flow_offload *flow)
+ {
+ 	struct flow_offload_work *offload;
+ 
+-	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_DESTROY);
++	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_DESTROY,
++					     false);
+ 	if (!offload)
+ 		return;
+ 
+@@ -1516,7 +1689,8 @@ void nf_flow_offload_stats(struct nf_flowtable *flowtable,
+ 	if ((delta >= (9 * flow_offload_get_timeout(flow)) / 10))
+ 		return;
+ 
+-	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_STATS);
++	offload = nf_flow_offload_work_alloc(flowtable, flow, FLOW_CLS_STATS,
++					     false);
+ 	if (!offload)
+ 		return;
+ 
+@@ -1759,6 +1933,123 @@ static const struct proc_ops nf_flow_offload_stats_pops = {
+ 	.proc_release = single_release,
+ };
+ 
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++static void nf_flow_offload_test_show_atomic(struct seq_file *m,
++					     const char *name,
++					     atomic64_t *stat)
++{
++	seq_printf(m, "%s=%lld\n", name, (long long)atomic64_read(stat));
++}
++
++static int nf_flow_offload_test_show(struct seq_file *m, void *unused)
++{
++	u32 head, count, start, i;
++	u64 seq;
++
++	seq_printf(m, "enabled=%u\n",
++		   READ_ONCE(nf_flow_offload_test_enabled) ? 1 : 0);
++	nf_flow_offload_test_show_atomic(m, "refresh_requests",
++					 &nf_flow_offload_test_stats.refresh_requests);
++	nf_flow_offload_test_show_atomic(m, "refresh_skip_pending",
++					 &nf_flow_offload_test_stats.refresh_skip_pending);
++	nf_flow_offload_test_show_atomic(m, "refresh_skip_hw_dying",
++					 &nf_flow_offload_test_stats.refresh_skip_hw_dying);
++	nf_flow_offload_test_show_atomic(m, "refresh_work_alloc_fail",
++					 &nf_flow_offload_test_stats.refresh_work_alloc_fail);
++	nf_flow_offload_test_show_atomic(m, "refresh_queue_fail",
++					 &nf_flow_offload_test_stats.refresh_queue_fail);
++	nf_flow_offload_test_show_atomic(m, "refresh_neigh_changed",
++					 &nf_flow_offload_test_stats.refresh_neigh_changed);
++	nf_flow_offload_test_show_atomic(m, "refresh_fail_alloc",
++					 &nf_flow_offload_test_stats.refresh_fail_alloc);
++	nf_flow_offload_test_show_atomic(m, "refresh_fail_no_callback",
++					 &nf_flow_offload_test_stats.refresh_fail_no_callback);
++	nf_flow_offload_test_show_atomic(m, "refresh_success_full",
++					 &nf_flow_offload_test_stats.refresh_success_full);
++	nf_flow_offload_test_show_atomic(m, "refresh_success_partial",
++					 &nf_flow_offload_test_stats.refresh_success_partial);
++
++	spin_lock_irq(&nf_flow_offload_test_lock);
++	count = nf_flow_offload_test_count;
++	if (count > NF_FLOW_OFFLOAD_TEST_RING_SIZE)
++		count = NF_FLOW_OFFLOAD_TEST_RING_SIZE;
++	head = nf_flow_offload_test_head;
++	seq = nf_flow_offload_test_seq;
++	spin_unlock_irq(&nf_flow_offload_test_lock);
++	seq_printf(m, "ring_count=%u ring_head=%u ring_seq=%llu\n",
++		   count, head, seq);
++	start = (head + NF_FLOW_OFFLOAD_TEST_RING_SIZE - count) %
++		NF_FLOW_OFFLOAD_TEST_RING_SIZE;
++	for (i = 0; i < count; i++) {
++		struct nf_flow_offload_test_entry e;
++		u32 idx = (start + i) % NF_FLOW_OFFLOAD_TEST_RING_SIZE;
++
++		spin_lock_irq(&nf_flow_offload_test_lock);
++		e = nf_flow_offload_test_ring[idx];
++		spin_unlock_irq(&nf_flow_offload_test_lock);
++		seq_printf(m,
++			   "event seq=%llu jiffies=%llu cookie=0x%016lx dir=%s origin=%s errno=%d\n",
++			   e.seq, e.jiffies, e.cookie,
++			   e.dir == FLOW_OFFLOAD_DIR_ORIGINAL ? "orig" : "reply",
++			   e.origin ? "refresh" : "initial", e.err);
++	}
++	return 0;
++}
++
++static int nf_flow_offload_test_open(struct inode *inode,
++				     struct file *file)
++{
++	return single_open(file, nf_flow_offload_test_show, NULL);
++}
++
++static ssize_t nf_flow_offload_test_write(struct file *file,
++					  const char __user *ubuf,
++					  size_t count, loff_t *ppos)
++{
++	unsigned long flags;
++	char buf[24], *cmd;
++	ssize_t ret = count;
++
++	if (!count || count >= sizeof(buf))
++		return -EINVAL;
++	if (copy_from_user(buf, ubuf, count))
++		return -EFAULT;
++	buf[count] = '\0';
++	cmd = strim(buf);
++	spin_lock_irqsave(&nf_flow_offload_test_lock, flags);
++	if (!strcmp(cmd, "on")) {
++		WRITE_ONCE(nf_flow_offload_test_enabled, true);
++	} else if (!strcmp(cmd, "off")) {
++		WRITE_ONCE(nf_flow_offload_test_enabled, false);
++	} else if (!strcmp(cmd, "reset")) {
++		nf_flow_offload_test_head = 0;
++		nf_flow_offload_test_count = 0;
++		nf_flow_offload_test_seq = 0;
++		memset(nf_flow_offload_test_ring, 0,
++		       sizeof(nf_flow_offload_test_ring));
++	} else if (!strcmp(cmd, "start")) {
++		nf_flow_offload_test_head = 0;
++		nf_flow_offload_test_count = 0;
++		nf_flow_offload_test_seq = 0;
++		memset(nf_flow_offload_test_ring, 0,
++		       sizeof(nf_flow_offload_test_ring));
++		WRITE_ONCE(nf_flow_offload_test_enabled, true);
++	} else {
++		ret = -EINVAL;
++	}
++	spin_unlock_irqrestore(&nf_flow_offload_test_lock, flags);
++	return ret;
++}
++
++static const struct proc_ops nf_flow_offload_test_pops = {
++	.proc_open = nf_flow_offload_test_open,
++	.proc_read = seq_read,
++	.proc_write = nf_flow_offload_test_write,
++	.proc_lseek = seq_lseek,
++	.proc_release = single_release,
++};
++#endif
++
+ int nf_flow_table_offload_init(void)
+ {
+ 	nf_flow_offload_add_wq  = alloc_workqueue("nf_ft_offload_add",
+@@ -1781,6 +2072,13 @@ int nf_flow_table_offload_init(void)
+ 					 &nf_flow_offload_stats_pops);
+ 	if (!nf_flow_stats_proc)
+ 		pr_warn("nf_flow_table_offload: failed to create stats proc entry\n");
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++	nf_flow_offload_test_proc = proc_create("nf_flow_offload_test", 0600,
++						init_net.proc_net,
++						&nf_flow_offload_test_pops);
++	if (!nf_flow_offload_test_proc)
++		pr_warn("nf_flow_table_offload: failed to create test proc entry\n");
++#endif
+ 
+ 	return 0;
+ 
+@@ -1793,6 +2091,12 @@ err_del_wq:
+ 
+ void nf_flow_table_offload_exit(void)
+ {
++#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
++	if (nf_flow_offload_test_proc) {
++		remove_proc_entry("nf_flow_offload_test", init_net.proc_net);
++		nf_flow_offload_test_proc = NULL;
++	}
++#endif
+ 	if (nf_flow_stats_proc) {
+ 		remove_proc_entry("nf_flow_offload_stats", init_net.proc_net);
+ 		nf_flow_stats_proc = NULL;

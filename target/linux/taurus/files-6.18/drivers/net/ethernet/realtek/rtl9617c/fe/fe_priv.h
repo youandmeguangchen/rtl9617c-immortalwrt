@@ -72,6 +72,14 @@ struct rtl_fe_port {
 	bool retired;
 };
 
+struct rtl_fe_binding {
+	struct rtl_fe_port *port;
+#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
+	u64 test_id;
+	unsigned long created_jiffies;
+#endif
+};
+
 struct rtl_fe_wifi_peer {
 	struct list_head list;
 	struct rtl_fe_port *port;
@@ -234,6 +242,9 @@ struct rtl_fe_flow {
 	bool published;
 	bool installed;
 	bool deleting;
+#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
+	unsigned long created_jiffies;
+#endif
 };
 
 struct rtl_fe_rule {

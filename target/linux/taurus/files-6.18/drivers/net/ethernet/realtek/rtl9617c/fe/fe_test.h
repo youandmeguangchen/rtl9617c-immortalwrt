@@ -7,6 +7,9 @@
 #include <linux/types.h>
 
 struct rtl_fe;
+struct rtl_fe_flow;
+struct rtl_fe_port;
+struct rtl_fe_binding;
 
 /*
  * Test-only error classification and deterministic failpoints for the FE
@@ -144,6 +147,19 @@ struct rtl_fe_test_eexist_entry {
 	u8 mask;
 	u8 source_type;
 	int err;
+	u64 existing_jiffies;
+	u64 existing_age_jiffies;
+	u64 existing_cookie;
+	u64 existing_owner_cookie;
+	u64 existing_gen;
+	u64 existing_binding_id;
+	u64 request_binding_id;
+	u32 existing_input_source;
+	u32 existing_output_source;
+	u32 request_input_source;
+	u32 request_output_source;
+	u8 existing_deleting;
+	u8 existing_hashed;
 };
 
 struct rtl_fe_test {
@@ -165,6 +181,23 @@ struct rtl_fe_test {
 	u32 eexist_count;
 	u64 eexist_seq;
 	struct rtl_fe_test_eexist_entry eexists[RTL_FE_TEST_EEXIST_RING];
+	atomic64_t binding_seq;
+	atomic64_t binding_flush_calls;
+	atomic64_t binding_flush_fail;
+	atomic64_t binding_flush_deleted;
+	atomic64_t binding_release_calls;
+	atomic64_t binding_release_fail;
+	atomic64_t destroy_skip_found_other_owner;
+	atomic64_t destroy_skip_not_found;
+	u64 binding_flush_last_jiffies;
+	u64 binding_release_last_jiffies;
+	u64 binding_flush_last_binding_id;
+	u64 binding_release_last_binding_id;
+	u32 binding_flush_last_port;
+	u32 binding_release_last_port;
+	u32 binding_flush_last_deleted;
+	int binding_flush_last_ret;
+	int binding_release_last_ret;
 };
 
 void rtl_fe_test_state_init(struct rtl_fe *fe);
@@ -179,9 +212,18 @@ enum rtl_fe_test_cmd rtl_fe_test_cmd_enter(struct rtl_fe *fe, int command);
 void rtl_fe_test_cmd_ok(struct rtl_fe *fe, enum rtl_fe_test_cmd cmd);
 void rtl_fe_test_mark(struct rtl_fe *fe, const char *fmt, ...);
 void rtl_fe_test_eexist(struct rtl_fe *fe, const struct rtl_fe_rule *data,
+			const struct rtl_fe_flow *existing,
 			unsigned long cookie, unsigned int hash_index,
 			u32 crc32, u16 crc16,
 			enum rtl_fe_test_eexist_source source, int err);
+void rtl_fe_test_binding_init(struct rtl_fe *fe,
+			      struct rtl_fe_binding *binding);
+void rtl_fe_test_binding_flush(struct rtl_fe *fe, struct rtl_fe_port *port,
+			       struct rtl_fe_binding *binding,
+			       unsigned int deleted, int ret);
+void rtl_fe_test_block_release(struct rtl_fe *fe, struct rtl_fe_port *port,
+			       struct rtl_fe_binding *binding, int ret);
+void rtl_fe_test_destroy_skip(struct rtl_fe *fe, bool found);
 
 /* Hooks in fe_main.c so the debugfs test command can drive real paths. */
 int rtl_fe_test_disable(struct rtl_fe *fe);
@@ -220,9 +262,17 @@ int rtl_fe_test_enable(struct rtl_fe *fe);
 	} while (0)
 #define RTL_FE_TEST_MARK(fe, fmt, ...) \
 	rtl_fe_test_mark((fe), (fmt), ##__VA_ARGS__)
-#define RTL_FE_TEST_EEXIST(fe, data, cookie, index, crc32, crc16, source, err) \
-	rtl_fe_test_eexist((fe), (data), (cookie), (index), (crc32), \
-			   (crc16), (source), (err))
+#define RTL_FE_TEST_EEXIST(fe, data, existing, cookie, index, crc32, crc16, source, err) \
+	rtl_fe_test_eexist((fe), (data), (existing), (cookie), (index), \
+			   (crc32), (crc16), (source), (err))
+#define RTL_FE_TEST_BINDING_INIT(fe, binding) \
+	rtl_fe_test_binding_init((fe), (binding))
+#define RTL_FE_TEST_BINDING_FLUSH(fe, port, binding, deleted, ret) \
+	rtl_fe_test_binding_flush((fe), (port), (binding), (deleted), (ret))
+#define RTL_FE_TEST_BLOCK_RELEASE(fe, port, binding, ret) \
+	rtl_fe_test_block_release((fe), (port), (binding), (ret))
+#define RTL_FE_TEST_DESTROY_SKIP(fe, found) \
+	rtl_fe_test_destroy_skip((fe), (found))
 #else
 #define RTL_FE_TEST_FAIL(fe, point, err) (0)
 #define RTL_FE_TEST_CB_DECL(cmd, stage)
@@ -234,8 +284,12 @@ int rtl_fe_test_enable(struct rtl_fe *fe);
 #define RTL_FE_TEST_ERR_RETURN(fe, cmd, stage, err) do { return (err); } while (0)
 #define RTL_FE_TEST_FINISH(fe, cmd, stage, ret) do { } while (0)
 #define RTL_FE_TEST_MARK(fe, fmt, ...) do { } while (0)
-#define RTL_FE_TEST_EEXIST(fe, data, cookie, index, crc32, crc16, source, err) \
+#define RTL_FE_TEST_EEXIST(fe, data, existing, cookie, index, crc32, crc16, source, err) \
 	do { } while (0)
+#define RTL_FE_TEST_BINDING_INIT(fe, binding) do { } while (0)
+#define RTL_FE_TEST_BINDING_FLUSH(fe, port, binding, deleted, ret) do { } while (0)
+#define RTL_FE_TEST_BLOCK_RELEASE(fe, port, binding, ret) do { } while (0)
+#define RTL_FE_TEST_DESTROY_SKIP(fe, found) do { } while (0)
 
 static inline void rtl_fe_test_state_init(struct rtl_fe *fe) { }
 static inline void rtl_fe_test_global_init(void) { }
