@@ -854,6 +854,7 @@ static int rtl_fe_test_lifecycle_show(struct seq_file *s, void *unused)
 	u64 flush_binding_id, release_binding_id;
 	u32 flush_port, release_port, flush_deleted;
 	int flush_ret, release_ret;
+	int i;
 
 	if (!fe || !fe->test.initialized)
 		return -ENODEV;
@@ -886,6 +887,24 @@ static int rtl_fe_test_lifecycle_show(struct seq_file *s, void *unused)
 			   &fe->test.destroy_skip_found_other_owner),
 		   (long long)atomic64_read(
 			   &fe->test.destroy_skip_not_found));
+	seq_printf(s, "parse_eop_total=%lld parse_eop_kind=[%lld,%lld,%lld] parse_eop_ip=[%lld,%lld,%lld,%lld,%lld]\n",
+		   (long long)atomic64_read(&fe->test.parse_eop_total),
+		   (long long)atomic64_read(&fe->test.parse_eop_kind[0]),
+		   (long long)atomic64_read(&fe->test.parse_eop_kind[1]),
+		   (long long)atomic64_read(&fe->test.parse_eop_kind[2]),
+		   (long long)atomic64_read(&fe->test.parse_eop_ip[0]),
+		   (long long)atomic64_read(&fe->test.parse_eop_ip[1]),
+		   (long long)atomic64_read(&fe->test.parse_eop_ip[2]),
+		   (long long)atomic64_read(&fe->test.parse_eop_ip[3]),
+		   (long long)atomic64_read(&fe->test.parse_eop_ip[4]));
+	for (i = 0; i < RTL_FE_TEST_PARSE_LINE_COUNT; i++) {
+		s64 v = atomic64_read(&fe->test.parse_eop_line[i]);
+
+		if (v)
+			seq_printf(s, "parse_eop_line[%u]=%lld\n",
+				   RTL_FE_TEST_PARSE_LINE_BASE + i,
+				   (long long)v);
+	}
 	return 0;
 }
 

@@ -2263,7 +2263,7 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 				    BIT_ULL(FLOW_DISSECTOR_KEY_ENC_OPTS);
 
 		if (rule->match.dissector->used_keys & ~allowed)
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 	}
 
 	has_v4 = flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS);
@@ -2271,21 +2271,21 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META) ||
 	    !flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC) ||
 	    has_v4 == has_v6)
-		return -EOPNOTSUPP;
+		RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
 		struct flow_match_control control;
 
 		flow_rule_match_control(rule, &control);
 		if (control.mask->flags || control.mask->thoff)
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 	}
 
 	flow_rule_match_meta(rule, &meta);
 	if (meta.mask->l2_miss || meta.mask->ingress_iftype ||
 	    meta.mask->ingress_ifindex != ~0U ||
 	    meta.key->ingress_ifindex != port->netdev->ifindex)
-		return -EOPNOTSUPP;
+		RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 
 	flow_rule_match_basic(rule, &basic);
 	protocol = basic.key->n_proto;
@@ -2293,19 +2293,19 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 		struct flow_match_pppoe pppoe;
 
 		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PPPOE))
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 		flow_rule_match_pppoe(rule, &pppoe);
 		if (pppoe.mask->session_id != htons(0xffff) ||
 		    pppoe.mask->ppp_proto != htons(0xffff) ||
 		    pppoe.mask->type != htons(0xffff) ||
 		    pppoe.key->type != htons(ETH_P_PPP_SES))
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 		if (pppoe.key->ppp_proto == htons(PPP_IP))
 			protocol = htons(ETH_P_IP);
 		else if (pppoe.key->ppp_proto == htons(PPP_IPV6))
 			protocol = htons(ETH_P_IPV6);
 		else
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 		data->pppoe_input = true;
 		data->pppoe_session = ntohs(pppoe.key->session_id);
 	}
@@ -2313,7 +2313,7 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 	data->kind = has_v6 ? RTL_FE_RULE_IPV6 : RTL_FE_RULE_IPV4;
 	if ((protocol != htons(ETH_P_IP) && protocol != htons(ETH_P_IPV6)) ||
 	    basic.mask->n_proto != htons(0xffff) || basic.mask->ip_proto != 0xff)
-		return -EOPNOTSUPP;
+		RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 
 	/*
 	 * TCP/UDP still require an exact L4 port key.  GRE is matched on the
@@ -2328,7 +2328,7 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 		gre = true;
 		break;
 	default:
-		return -EOPNOTSUPP;
+		RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 	}
 	/*
 	 * A tunnel/encap key would describe the inner packet, which this table
@@ -2338,21 +2338,21 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_IPV4_ADDRS) ||
 		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_IPV6_ADDRS) ||
 		    flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ENC_PORTS)))
-		return -EOPNOTSUPP;
+		RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 	ret = rtl_fe_parse_tunnel(rule, data);
 	if (ret)
 		return ret;
 	if (!data->tunnel_type) {
 		if ((data->kind == RTL_FE_RULE_IPV6) !=
 		    (protocol == htons(ETH_P_IPV6)))
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 	} else if (data->tunnel_af && data->pppoe_input) {
 		if ((data->tunnel_af == AF_INET6) !=
 		    (protocol == htons(ETH_P_IPV6)))
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 	}
 	if (gre && data->tunnel_type)
-		return -EOPNOTSUPP;
+		RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 	if (!data->tunnel_type &&
 	    (rule->match.dissector->used_keys &
 	     (BIT_ULL(FLOW_DISSECTOR_KEY_ENC_CONTROL) |
@@ -2361,17 +2361,17 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 	      BIT_ULL(FLOW_DISSECTOR_KEY_ENC_PORTS) |
 	      BIT_ULL(FLOW_DISSECTOR_KEY_ENC_KEYID) |
 	      BIT_ULL(FLOW_DISSECTOR_KEY_ENC_OPTS))))
-		return -EOPNOTSUPP;
+		RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_TCP)) {
 		__be16 fin_rst = cpu_to_be16(be32_to_cpu(TCP_FLAG_RST |
 							 TCP_FLAG_FIN) >> 16);
 		struct flow_match_tcp tcp;
 
 		if (basic.key->ip_proto != IPPROTO_TCP)
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 		flow_rule_match_tcp(rule, &tcp);
 		if (tcp.key->flags || (tcp.mask->flags & ~fin_rst))
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 	}
 
 	ret = rtl_fe_parse_vlans(rule, data);
@@ -2382,11 +2382,11 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 
 	if (!gre) {
 		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_PORTS))
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 		flow_rule_match_ports(rule, &ports);
 		if (ports.mask->src != htons(0xffff) ||
 		    ports.mask->dst != htons(0xffff))
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 		sport = ntohs(ports.key->src);
 		dport = ntohs(ports.key->dst);
 	}
@@ -2404,12 +2404,12 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 
 	if (data->kind == RTL_FE_RULE_IPV6) {
 		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV6_ADDRS))
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 		flow_rule_match_ipv6_addrs(rule, &addrs6);
 		for (i = 0; i < 4; i++) {
 			if (addrs6.mask->src.s6_addr32[i] != htonl(~0U) ||
 			    addrs6.mask->dst.s6_addr32[i] != htonl(~0U))
-				return -EOPNOTSUPP;
+				RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 			data->key.source[i] = ntohl(addrs6.key->src.s6_addr32[i]);
 			data->key.destination[i] = ntohl(addrs6.key->dst.s6_addr32[i]);
 		}
@@ -2417,10 +2417,10 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 		memcpy(new_destination6, &addrs6.key->dst, sizeof(new_destination6));
 	} else {
 		if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_IPV4_ADDRS))
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 		flow_rule_match_ipv4_addrs(rule, &addrs);
 		if (addrs.mask->src != htonl(~0U) || addrs.mask->dst != htonl(~0U))
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 		data->key.source[3] = ntohl(addrs.key->src);
 		data->key.destination[3] = ntohl(addrs.key->dst);
 		new_source = addrs.key->src;
@@ -2437,7 +2437,7 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 		case FLOW_ACTION_PPPOE_PUSH:
 			if (!act->pppoe.sid || !act->pppoe.mtu ||
 			    act->pppoe.mtu > FE_MTU_MASK)
-				return -EOPNOTSUPP;
+				RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 			data->egress_pppoe = 3U | ((unsigned int)act->pppoe.sid << 2);
 			data->mtu = act->pppoe.mtu;
 			break;
@@ -2452,7 +2452,7 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 			break;
 		case FLOW_ACTION_PRIORITY:
 			if (act->priority > 7)
-				return -EOPNOTSUPP;
+				RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 			cos = act->priority;
 			cos_set = true;
 			break;
@@ -2462,7 +2462,7 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 			u32 police_kbps, police_burst;
 
 			if (data->police)
-				return -EOPNOTSUPP;
+				RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 			/* peakrate / packet-rate / burst_pkt / overhead / avrate
 			 * have no recovered hardware counterpart (U4), so a rule
 			 * that uses them is refused rather than partly honoured.
@@ -2474,7 +2474,7 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 			if (act->police.peakrate_bytes_ps ||
 			    act->police.rate_pkt_ps || act->police.burst_pkt ||
 			    act->police.overhead || act->police.avrate)
-				return -EOPNOTSUPP;
+				RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 			ret = rtl_fe_police_encode(act->police.rate_bytes_ps,
 						   act->police.burst,
 						   act->police.exceed.act_id,
@@ -2499,11 +2499,11 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 
 				if (n_proto != htons(ETH_P_IP) &&
 				    n_proto != htons(ETH_P_IPV6))
-					return -EOPNOTSUPP;
+					RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 				ipv6 = n_proto == htons(ETH_P_IPV6);
 				if (data->tunnel_type ||
 				    (data->kind == RTL_FE_RULE_IPV6) != ipv6)
-					return -EOPNOTSUPP;
+					RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 				ret = rtl_fe_dscp_mangle(act, ipv6, &dscp);
 				if (ret)
 					return ret;
@@ -2512,14 +2512,14 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 			}
 			case FLOW_ACT_MANGLE_HDR_TYPE_ETH:
 				if (offset > ETH_HLEN - sizeof(val))
-					return -EOPNOTSUPP;
+					RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 				val = get_unaligned((u32 *)(eth + offset));
 				put_unaligned((val & act->mangle.mask) | act->mangle.val,
 					      (u32 *)(eth + offset));
 				break;
 			case FLOW_ACT_MANGLE_HDR_TYPE_IP4:
 				if (data->kind != RTL_FE_RULE_IPV4)
-					return -EOPNOTSUPP;
+					RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 				if (act->mangle.mask) {
 					ret = rtl_fe_dscp_mangle(act, false, &dscp);
 					if (ret)
@@ -2529,17 +2529,17 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 				}
 				/* GRE is forwarded untouched: no address NAT. */
 				if (gre)
-					return -EOPNOTSUPP;
+					RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 				if (offset == offsetof(struct iphdr, saddr))
 					memcpy(&new_source, &act->mangle.val, 4);
 				else if (offset == offsetof(struct iphdr, daddr))
 					memcpy(&new_destination, &act->mangle.val, 4);
 				else
-					return -EOPNOTSUPP;
+					RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 				break;
 			case FLOW_ACT_MANGLE_HDR_TYPE_IP6:
 				if (data->kind != RTL_FE_RULE_IPV6)
-					return -EOPNOTSUPP;
+					RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 				if (offset < offsetof(struct ipv6hdr, saddr)) {
 					ret = rtl_fe_dscp_mangle(act, true, &dscp);
 					if (ret)
@@ -2548,7 +2548,7 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 					break;
 				}
 				if (gre)
-					return -EOPNOTSUPP;
+					RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 				if (offset < offsetof(struct ipv6hdr, daddr))
 					ret = rtl_fe_ipv6_mangle(new_source6, offset,
 								 offsetof(struct ipv6hdr, saddr),
@@ -2567,7 +2567,7 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 				__be16 pair[2] = { new_sport, new_dport };
 
 				if (gre || offset)
-					return -EOPNOTSUPP;
+					RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 				memcpy(&val, pair, 4);
 				val = (val & act->mangle.mask) | act->mangle.val;
 				memcpy(pair, &val, 4);
@@ -2576,16 +2576,16 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 				break;
 			}
 			default:
-				return -EOPNOTSUPP;
+				RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 			}
 			break;
 		default:
-			return -EOPNOTSUPP;
+			RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 		}
 	}
 
 	if (!output || output == port->netdev)
-		return -EOPNOTSUPP;
+		RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 	ether_addr_copy(data->destination, eth);
 	ether_addr_copy(data->source, eth + ETH_ALEN);
 	if (!is_valid_ether_addr(data->source) ||
@@ -2606,9 +2606,9 @@ static int rtl_fe_parse_l3_prepare(struct rtl_fe_port *port,
 				      new_dport != htons(dport);
 	}
 	if (gre && (source_changed || destination_changed))
-		return -EOPNOTSUPP;
+		RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 	if (source_changed && destination_changed)
-		return -EOPNOTSUPP;
+		RTL_FE_TEST_PARSE_EOPNOTSUPP(data);
 	ret = rtl_fe_vlan_edit_done(&edit);
 	if (ret)
 		return ret;
@@ -2668,8 +2668,14 @@ static int rtl_fe_parse_prepare(struct rtl_fe_port *port,
 				struct net_device **out_dev)
 {
 	struct flow_rule *rule = flow_cls_offload_flow_rule(cls);
+	int ret;
 
-	return rtl_fe_parse_l3_prepare(port, rule, data, out_dev);
+	ret = rtl_fe_parse_l3_prepare(port, rule, data, out_dev);
+#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
+	if (ret == -EOPNOTSUPP && !data->parse_fail_line)
+		data->parse_fail_line = __LINE__;
+#endif
+	return ret;
 }
 
 static int rtl_fe_parse_finish(struct rtl_fe_port *port,
@@ -3485,39 +3491,138 @@ static int rtl_fe_install_tunnel(struct rtl_fe *fe,
 	return 0;
 }
 
-int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
-		   unsigned long cookie, struct rtl_fe_flow **out)
+static bool rtl_fe_action_equal(const struct rtl_fe_action *a,
+				const struct rtl_fe_action *b)
+{
+	unsigned int i;
+
+	if (a->address != b->address ||
+	    memcmp(a->address6, b->address6, sizeof(a->address6)) ||
+	    a->port != b->port ||
+	    a->destination != b->destination ||
+	    a->mac_da_index != b->mac_da_index ||
+	    a->ingress_interface != b->ingress_interface ||
+	    a->egress_interface != b->egress_interface ||
+	    a->cos != b->cos ||
+	    a->check_mask != b->check_mask ||
+	    a->translate != b->translate ||
+	    a->translate_destination != b->translate_destination ||
+	    a->translate_ipv6 != b->translate_ipv6 ||
+	    a->deep_queue != b->deep_queue ||
+	    a->vlan_set != b->vlan_set ||
+	    a->vlan_count != b->vlan_count ||
+	    a->pppoe_pop != b->pppoe_pop ||
+	    a->mtu_set != b->mtu_set ||
+	    a->mtu_index != b->mtu_index ||
+	    a->dip_remap_vld != b->dip_remap_vld ||
+	    a->dip_remap != b->dip_remap ||
+	    a->vxlan_sport != b->vxlan_sport ||
+	    a->vxlan_sport_en != b->vxlan_sport_en ||
+	    a->pop_l3_en != b->pop_l3_en ||
+	    a->pop_l3_chk_ecn != b->pop_l3_chk_ecn ||
+	    a->gem_set != b->gem_set ||
+	    a->gem_index != b->gem_index ||
+	    a->bridge != b->bridge ||
+	    a->mdata_byte_vld != b->mdata_byte_vld ||
+	    a->mdata_byte != b->mdata_byte ||
+	    a->mcgid != b->mcgid ||
+	    a->dscp != b->dscp ||
+	    a->dscp_set != b->dscp_set ||
+	    a->mirror != b->mirror ||
+	    a->mcast != b->mcast)
+		return false;
+	for (i = 0; i < ARRAY_SIZE(a->vlan); i++)
+		if (a->vlan[i].vid != b->vlan[i].vid ||
+		    a->vlan[i].tpid != b->vlan[i].tpid ||
+		    a->vlan[i].priority != b->vlan[i].priority ||
+		    a->vlan[i].dei != b->vlan[i].dei)
+			return false;
+	return true;
+}
+
+static bool rtl_fe_key_equal(const struct rtl_fe_key *a,
+			     const struct rtl_fe_key *b)
+{
+	return !memcmp(a->source, b->source, sizeof(a->source)) &&
+	       !memcmp(a->destination, b->destination,
+		       sizeof(a->destination)) &&
+	       a->source_port == b->source_port &&
+	       a->destination_port == b->destination_port &&
+	       a->llid == b->llid && a->protocol == b->protocol &&
+	       a->ingress == b->ingress && a->profile == b->profile &&
+	       a->mask == b->mask;
+}
+
+static bool rtl_fe_rule_equal(const struct rtl_fe_rule *a,
+			      const struct rtl_fe_rule *b)
+{
+	unsigned int i;
+
+	if (a->kind != b->kind ||
+	    !rtl_fe_key_equal(&a->key, &b->key) ||
+	    !rtl_fe_action_equal(&a->action, &b->action) ||
+	    a->input != b->input || a->output != b->output ||
+	    a->binding != b->binding ||
+	    a->vlan_count != b->vlan_count ||
+	    a->vlan_exact != b->vlan_exact || a->cos_set != b->cos_set ||
+	    a->protocol != b->protocol ||
+	    a->ppp_protocol_slot != b->ppp_protocol_slot ||
+	    a->ethernet_protocol != b->ethernet_protocol ||
+	    a->pppoe_input != b->pppoe_input ||
+	    a->pppoe_session != b->pppoe_session ||
+	    a->egress_pppoe != b->egress_pppoe || a->mtu != b->mtu ||
+	    a->police_kbps != b->police_kbps ||
+	    a->police_burst != b->police_burst || a->police != b->police ||
+	    a->tunnel_type != b->tunnel_type ||
+	    a->tunnel_decap != b->tunnel_decap ||
+	    a->tunnel_af != b->tunnel_af ||
+	    a->tunnel_ppp_len != b->tunnel_ppp_len ||
+	    a->tunnel_flags != b->tunnel_flags ||
+	    a->tunnel_sport != b->tunnel_sport ||
+	    a->tunnel_dport != b->tunnel_dport ||
+	    a->tunnel_tid != b->tunnel_tid || a->tunnel_sid != b->tunnel_sid ||
+	    a->tunnel_peer_tid != b->tunnel_peer_tid ||
+	    a->tunnel_peer_sid != b->tunnel_peer_sid ||
+	    a->tunnel_vni != b->tunnel_vni ||
+	    a->tunnel_gre_seq != b->tunnel_gre_seq ||
+	    a->tunnel_gre_ack != b->tunnel_gre_ack ||
+	    a->ethernet_bytes != b->ethernet_bytes ||
+	    a->hostpol_resolved != b->hostpol_resolved ||
+	    a->hostpol_found != b->hostpol_found ||
+	    !rtl_fe_acct_equal(&a->in_acct, &b->in_acct) ||
+	    !rtl_fe_acct_equal(&a->out_acct, &b->out_acct))
+		return false;
+	for (i = 0; i < ARRAY_SIZE(a->vlan); i++)
+		if (a->vlan[i].vid != b->vlan[i].vid ||
+		    a->vlan[i].tpid != b->vlan[i].tpid ||
+		    a->vlan[i].priority != b->vlan[i].priority ||
+		    a->vlan[i].dei != b->vlan[i].dei)
+			return false;
+	return !memcmp(a->ingress_tci, b->ingress_tci,
+		       sizeof(a->ingress_tci)) &&
+	       !memcmp(a->tunnel_src, b->tunnel_src,
+		       sizeof(a->tunnel_src)) &&
+	       !memcmp(a->tunnel_dst, b->tunnel_dst,
+		       sizeof(a->tunnel_dst)) &&
+	       !memcmp(a->source, b->source, sizeof(a->source)) &&
+	       !memcmp(a->destination, b->destination,
+		       sizeof(a->destination)) &&
+	       !memcmp(a->hostpol_source, b->hostpol_source,
+		       sizeof(a->hostpol_source));
+}
+
+static int rtl_fe_install_new(struct rtl_fe *fe, struct rtl_fe_rule *data,
+			      unsigned long cookie, struct rtl_fe_flow **out)
 {
 	struct rtl_fe_tunnel_binding tunnel = { };
 	u32 words[RTL_FE_KEY_WORDS], action[RTL_FE_ACTION_MAX_WORDS];
 	u32 counters[RTL_FE_COUNTER_WORDS], crc32;
-	struct rtl_fe *fe = port->fe;
 	struct rtl_fe_wifi_peer *peer;
 	struct rtl_fe_flow *flow;
 	unsigned int index, start;
 	u16 crc16;
 	int ret;
 
-	if (out)
-		*out = NULL;
-	if (port->retired)
-		return -ENODEV;
-	if (!rtl_fe_port_ready(data->input) || !rtl_fe_port_ready(data->output))
-		return -EOPNOTSUPP;
-	if (!fe->enabled || !netif_running(data->input->netdev) ||
-	    !netif_running(data->output->netdev) ||
-	    !netif_carrier_ok(data->input->netdev) ||
-	    !netif_carrier_ok(data->output->netdev))
-		return -EAGAIN;
-	if (cookie) {
-		struct rtl_fe_flow *existing = rtl_fe_flow_find(fe, cookie);
-
-		if (existing) {
-			RTL_FE_TEST_EEXIST(fe, data, existing, cookie, 0, 0, 0,
-					   RTL_FE_TEST_EEXIST_COOKIE, -EEXIST);
-			return -EEXIST;
-		}
-	}
 	if (data->tunnel_type &&
 	    (data->kind == RTL_FE_RULE_BRIDGE ||
 	     !rtl_fe_tunnel_type_enabled(data->tunnel_type)))
@@ -3571,6 +3676,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	flow->ingress_session = data->pppoe_session;
 	flow->ethernet_protocol = data->ethernet_protocol;
 	ether_addr_copy(flow->ethernet_source, data->source);
+	flow->request = *data;
 
 	__set_bit(index, fe->hashes);
 	ret = rhashtable_insert_fast(&fe->cookies, &flow->node, rtl_fe_flow_params);
@@ -3801,6 +3907,83 @@ rollback:
 	return ret;
 }
 
+int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
+		   unsigned long cookie, struct rtl_fe_flow **out)
+{
+	struct rtl_fe *fe = port->fe;
+	struct rtl_fe_flow *existing;
+	bool mirror;
+
+	if (out)
+		*out = NULL;
+	if (port->retired)
+		return -ENODEV;
+	if (!rtl_fe_port_ready(data->input) || !rtl_fe_port_ready(data->output))
+		return -EOPNOTSUPP;
+	if (!fe->enabled || !netif_running(data->input->netdev) ||
+	    !netif_running(data->output->netdev) ||
+	    !netif_carrier_ok(data->input->netdev) ||
+	    !netif_carrier_ok(data->output->netdev))
+		return -EAGAIN;
+	if (!cookie)
+		return rtl_fe_install_new(fe, data, cookie, out);
+
+	existing = rtl_fe_flow_find(fe, cookie);
+	if (!existing)
+		return rtl_fe_install_new(fe, data, cookie, out);
+	if (existing->deleting || !existing->hashed ||
+	    !existing->published || !existing->installed ||
+	    READ_ONCE(existing->owner_cookie) != (u64)cookie) {
+		atomic64_inc(&fe->offload_stats.refresh_busy);
+		return -EAGAIN;
+	}
+	mirror = READ_ONCE(fe->mirror_enabled) &&
+		 !READ_ONCE(fe->mirror_selective) &&
+		 data->kind != RTL_FE_RULE_BRIDGE && !data->action.bridge;
+	if (existing->input == data->input &&
+	    existing->output == data->output &&
+	    existing->binding == data->binding &&
+	    existing->mirror_flow == mirror &&
+	    rtl_fe_rule_equal(&existing->request, data)) {
+		atomic64_inc(&fe->offload_stats.refresh_idempotent);
+		if (out)
+			*out = existing;
+		return 0;
+	}
+
+	/*
+	 * A same-cookie request that changed state cannot stay as the old
+	 * hardware action.  Tear down the live rule, install the new one, and
+	 * restore the old rule if the replacement cannot be installed.
+	 */
+	{
+		struct rtl_fe_rule old_rule = existing->request;
+		int ret;
+
+		atomic64_inc(&fe->offload_stats.refresh_mismatch);
+		ret = rtl_fe_delete(fe, existing);
+		if (ret) {
+			atomic64_inc(&fe->offload_stats.refresh_replace_fail);
+			return ret;
+		}
+		ret = rtl_fe_install_new(fe, data, cookie, out);
+		if (!ret) {
+			atomic64_inc(&fe->offload_stats.refresh_replace_success);
+			return 0;
+		}
+		atomic64_inc(&fe->offload_stats.refresh_replace_fail);
+		if (rtl_fe_flow_find(fe, cookie)) {
+			atomic64_inc(&fe->offload_stats.refresh_rollback_fail);
+			return ret;
+		}
+		if (!rtl_fe_install_new(fe, &old_rule, cookie, NULL))
+			atomic64_inc(&fe->offload_stats.refresh_rollback_success);
+		else
+			atomic64_inc(&fe->offload_stats.refresh_rollback_fail);
+		return ret;
+	}
+}
+
 static int rtl_fe_stats(struct rtl_fe *fe, struct rtl_fe_flow *flow,
 			struct flow_cls_offload *cls)
 {
@@ -3902,6 +4085,72 @@ static enum rtl_fe_offload_errno rtl_fe_offload_errno_index(int err)
 	}
 }
 
+#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
+static void rtl_fe_test_parse_eop_mark(struct rtl_fe *fe,
+				       struct flow_cls_offload *cls,
+				       const struct rtl_fe_rule *data)
+{
+	struct flow_rule *rule = flow_cls_offload_flow_rule(cls);
+	struct flow_action_entry *act;
+	unsigned int actions = 0;
+	int first_action = -1;
+	unsigned long long used = 0;
+	u16 n_proto = 0;
+	u8 ip_proto = 0;
+	unsigned int kind = 2;
+	unsigned int ip_class = 0;
+	unsigned int line = data->parse_fail_line;
+	int i;
+
+	if (rule) {
+		bool has_v4 = flow_rule_match_key(rule,
+						  FLOW_DISSECTOR_KEY_IPV4_ADDRS);
+		bool has_v6 = flow_rule_match_key(rule,
+						  FLOW_DISSECTOR_KEY_IPV6_ADDRS);
+
+		used = rule->match.dissector->used_keys;
+		kind = has_v4 && !has_v6 ? 0 : has_v6 && !has_v4 ? 1 : 2;
+		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_BASIC)) {
+			struct flow_match_basic basic;
+
+			flow_rule_match_basic(rule, &basic);
+			n_proto = ntohs(basic.key->n_proto);
+			ip_proto = basic.key->ip_proto;
+			switch (ip_proto) {
+			case IPPROTO_TCP:
+				ip_class = 1;
+				break;
+			case IPPROTO_UDP:
+				ip_class = 2;
+				break;
+			case IPPROTO_GRE:
+				ip_class = 3;
+				break;
+			default:
+				ip_class = 4;
+				break;
+			}
+		}
+		flow_action_for_each(i, act, &rule->action) {
+			if (first_action < 0)
+				first_action = act->id;
+			actions++;
+		}
+	}
+	atomic64_inc(&fe->test.parse_eop_total);
+	atomic64_inc(&fe->test.parse_eop_kind[kind]);
+	atomic64_inc(&fe->test.parse_eop_ip[ip_class]);
+	if (line >= RTL_FE_TEST_PARSE_LINE_BASE &&
+	    line < RTL_FE_TEST_PARSE_LINE_BASE + RTL_FE_TEST_PARSE_LINE_COUNT)
+		atomic64_inc(&fe->test.parse_eop_line[
+					line - RTL_FE_TEST_PARSE_LINE_BASE]);
+	RTL_FE_TEST_MARK(fe,
+			 "parse_eop kind=%u proto=0x%04x ip=%u line=%u used=0x%llx acts=%u first=%d",
+			 kind, n_proto, ip_proto, line, used, actions,
+			 first_action);
+}
+#endif
+
 static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 {
 	struct flow_cls_offload *cls = type_data;
@@ -3966,6 +4215,10 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 		if (ret) {
 			atomic64_inc(&fe->offload_stats.parse_prepare_fail[
 				rtl_fe_offload_errno_index(ret)]);
+#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
+			if (ret == -EOPNOTSUPP)
+				rtl_fe_test_parse_eop_mark(fe, cls, &data);
+#endif
 			RTL_FE_TEST_STAGE(tstage,
 					  RTL_FE_TEST_STAGE_PARSE_PREPARE);
 			RTL_FE_TEST_ERR_RETURN(fe, tcmd, tstage, ret);
@@ -5016,6 +5269,20 @@ static int rtl_fe_offload_stats_show(struct seq_file *s, void *unused)
 	}
 	seq_printf(s, "install_rollback_fail=%lld\n",
 		   (long long)atomic64_read(&st->install_rollback_fail));
+	seq_printf(s, "refresh_idempotent=%lld\n",
+		   (long long)atomic64_read(&st->refresh_idempotent));
+	seq_printf(s, "refresh_busy=%lld\n",
+		   (long long)atomic64_read(&st->refresh_busy));
+	seq_printf(s, "refresh_mismatch=%lld\n",
+		   (long long)atomic64_read(&st->refresh_mismatch));
+	seq_printf(s, "refresh_replace_success=%lld\n",
+		   (long long)atomic64_read(&st->refresh_replace_success));
+	seq_printf(s, "refresh_replace_fail=%lld\n",
+		   (long long)atomic64_read(&st->refresh_replace_fail));
+	seq_printf(s, "refresh_rollback_success=%lld\n",
+		   (long long)atomic64_read(&st->refresh_rollback_success));
+	seq_printf(s, "refresh_rollback_fail=%lld\n",
+		   (long long)atomic64_read(&st->refresh_rollback_fail));
 	seq_printf(s, "destroy_callbacks=%lld\n",
 		   (long long)atomic64_read(&st->destroy_callbacks));
 	seq_printf(s, "destroy_success=%lld\n",

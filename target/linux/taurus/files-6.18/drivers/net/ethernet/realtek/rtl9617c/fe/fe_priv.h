@@ -147,16 +147,73 @@ struct rtl_fe_bridge_tag {
 	u16 protocol;
 };
 
+struct rtl_fe_rule {
+	enum rtl_fe_rule_kind kind;
+	struct rtl_fe_key key;
+	struct rtl_fe_action action;
+	struct rtl_fe_port *input;
+	struct rtl_fe_port *output;
+	struct rtl_fe_binding *binding;
+	struct rtl_fe_vlan vlan[2];
+	u8 vlan_count;
+	bool vlan_exact;
+	bool cos_set;
+	u8 protocol;
+	u16 ingress_tci[2];
+	u8 ppp_protocol_slot;
+	u16 ethernet_protocol;
+	bool pppoe_input;
+	unsigned int pppoe_session;
+	unsigned int egress_pppoe;
+	unsigned int mtu;
+	/* FLOW_ACTION_POLICE, already reduced by rtl_fe_police_encode() to the
+	 * one shape the L3TE profile can express (kbps rate, 12 bit burst).
+	 */
+	u32 police_kbps;
+	u32 police_burst;
+	bool police;
+	/* DS-Lite / 6RD / L2TP / PPTP tunnel request parsed from
+	 * FLOW_DISSECTOR_KEY_ENC_* and FLOW_ACTION_TUNNEL_ENCAP/DECAP.
+	 * tunnel_type is an enum rtl_fe_dual_type; zero means an ordinary
+	 * flow.  Addresses are in network byte order (16 bytes for IPv6,
+	 * first 4 bytes for IPv4).
+	 */
+	u8 tunnel_type;
+	bool tunnel_decap;
+	u8 tunnel_af;
+	u8 tunnel_ppp_len;
+	u8 tunnel_flags;
+	u16 tunnel_sport;
+	u16 tunnel_dport;
+	u16 tunnel_tid;
+	u16 tunnel_sid;
+	u16 tunnel_peer_tid;
+	u16 tunnel_peer_sid;
+	u32 tunnel_vni;
+	u32 tunnel_gre_seq;
+	u32 tunnel_gre_ack;
+	u8 tunnel_src[16];
+	u8 tunnel_dst[16];
+	u8 ethernet_bytes;
+	u8 source[ETH_ALEN];
+	u8 destination[ETH_ALEN];
+	u8 hostpol_source[ETH_ALEN];
+	bool hostpol_resolved;
+	bool hostpol_found;
+#if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
+	u32 parse_fail_line;
+#endif
+	struct rtl_fe_acct_chain in_acct;
+	struct rtl_fe_acct_chain out_acct;
+};
+
 struct rtl_fe_flow {
 	struct rhash_head node;
 	struct list_head list;
 	struct list_head retry;
-	/*
-	 * Netfilter flow_offload_rule_alloc() assigns a brand new cookie on
-	 * every hardware re-add (refresh), so a flow can be reachable under
-	 * more than one cookie over its life.  The flow is only destroyed by
-	 * the binding that currently owns it: a late DESTROY from an older
-	 * cookie must not tear down the replacement rule.
+	/* Cookie that owns this installed hardware rule.  Linux flowtable
+	 * refresh uses the same tuple cookie, so owner_cookie normally equals
+	 * cookie; DESTROY still has to match the owner before deleting.
 	 */
 	u64 owner_cookie;
 	struct list_head bridge_list;
@@ -242,66 +299,14 @@ struct rtl_fe_flow {
 	bool published;
 	bool installed;
 	bool deleting;
+	/* Parsed request captured before install mutates data in place.
+	 * Same-cookie Linux flowtable refresh is idempotent only when this
+	 * request, binding and ports still match the live hardware rule.
+	 */
+	struct rtl_fe_rule request;
 #if IS_ENABLED(CONFIG_RTL9617C_TEST_FAILPOINTS)
 	unsigned long created_jiffies;
 #endif
-};
-
-struct rtl_fe_rule {
-	enum rtl_fe_rule_kind kind;
-	struct rtl_fe_key key;
-	struct rtl_fe_action action;
-	struct rtl_fe_port *input;
-	struct rtl_fe_port *output;
-	struct rtl_fe_binding *binding;
-	struct rtl_fe_vlan vlan[2];
-	u8 vlan_count;
-	bool vlan_exact;
-	bool cos_set;
-	u8 protocol;
-	u16 ingress_tci[2];
-	u8 ppp_protocol_slot;
-	u16 ethernet_protocol;
-	bool pppoe_input;
-	unsigned int pppoe_session;
-	unsigned int egress_pppoe;
-	unsigned int mtu;
-	/* FLOW_ACTION_POLICE, already reduced by rtl_fe_police_encode() to the
-	 * one shape the L3TE profile can express (kbps rate, 12 bit burst).
-	 */
-	u32 police_kbps;
-	u32 police_burst;
-	bool police;
-	/* DS-Lite / 6RD / L2TP / PPTP tunnel request parsed from
-	 * FLOW_DISSECTOR_KEY_ENC_* and FLOW_ACTION_TUNNEL_ENCAP/DECAP.
-	 * tunnel_type is an enum rtl_fe_dual_type; zero means an ordinary
-	 * flow.  Addresses are in network byte order (16 bytes for IPv6,
-	 * first 4 bytes for IPv4).
-	 */
-	u8 tunnel_type;
-	bool tunnel_decap;
-	u8 tunnel_af;
-	u8 tunnel_ppp_len;
-	u8 tunnel_flags;
-	u16 tunnel_sport;
-	u16 tunnel_dport;
-	u16 tunnel_tid;
-	u16 tunnel_sid;
-	u16 tunnel_peer_tid;
-	u16 tunnel_peer_sid;
-	u32 tunnel_vni;
-	u32 tunnel_gre_seq;
-	u32 tunnel_gre_ack;
-	u8 tunnel_src[16];
-	u8 tunnel_dst[16];
-	u8 ethernet_bytes;
-	u8 source[ETH_ALEN];
-	u8 destination[ETH_ALEN];
-	u8 hostpol_source[ETH_ALEN];
-	bool hostpol_resolved;
-	bool hostpol_found;
-	struct rtl_fe_acct_chain in_acct;
-	struct rtl_fe_acct_chain out_acct;
 };
 
 enum rtl_fe_offload_errno {
@@ -339,6 +344,13 @@ struct rtl_fe_offload_stats {
 	atomic64_t install_success;
 	atomic64_t install_fail[RTL_FE_OFFLOAD_ERR_MAX];
 	atomic64_t install_rollback_fail;
+	atomic64_t refresh_idempotent;
+	atomic64_t refresh_busy;
+	atomic64_t refresh_mismatch;
+	atomic64_t refresh_replace_success;
+	atomic64_t refresh_replace_fail;
+	atomic64_t refresh_rollback_success;
+	atomic64_t refresh_rollback_fail;
 	atomic64_t destroy_callbacks;
 	atomic64_t destroy_success;
 	atomic64_t destroy_skip_lookup;

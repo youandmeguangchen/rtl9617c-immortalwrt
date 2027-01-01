@@ -102,6 +102,8 @@ enum rtl_fe_test_point {
 #define RTL_FE_TEST_MARK_RING		64
 #define RTL_FE_TEST_MARK_LEN		96
 #define RTL_FE_TEST_EEXIST_RING		32
+#define RTL_FE_TEST_PARSE_LINE_BASE	2000
+#define RTL_FE_TEST_PARSE_LINE_COUNT	1024
 
 struct rtl_fe_rule;
 
@@ -189,6 +191,10 @@ struct rtl_fe_test {
 	atomic64_t binding_release_fail;
 	atomic64_t destroy_skip_found_other_owner;
 	atomic64_t destroy_skip_not_found;
+	atomic64_t parse_eop_total;
+	atomic64_t parse_eop_kind[3];
+	atomic64_t parse_eop_ip[5];
+	atomic64_t parse_eop_line[RTL_FE_TEST_PARSE_LINE_COUNT];
 	u64 binding_flush_last_jiffies;
 	u64 binding_release_last_jiffies;
 	u64 binding_flush_last_binding_id;
@@ -273,6 +279,11 @@ int rtl_fe_test_enable(struct rtl_fe *fe);
 	rtl_fe_test_block_release((fe), (port), (binding), (ret))
 #define RTL_FE_TEST_DESTROY_SKIP(fe, found) \
 	rtl_fe_test_destroy_skip((fe), (found))
+#define RTL_FE_TEST_PARSE_EOPNOTSUPP(data) \
+	do { \
+		(data)->parse_fail_line = __LINE__; \
+		return -EOPNOTSUPP; \
+	} while (0)
 #else
 #define RTL_FE_TEST_FAIL(fe, point, err) (0)
 #define RTL_FE_TEST_CB_DECL(cmd, stage)
@@ -290,6 +301,7 @@ int rtl_fe_test_enable(struct rtl_fe *fe);
 #define RTL_FE_TEST_BINDING_FLUSH(fe, port, binding, deleted, ret) do { } while (0)
 #define RTL_FE_TEST_BLOCK_RELEASE(fe, port, binding, ret) do { } while (0)
 #define RTL_FE_TEST_DESTROY_SKIP(fe, found) do { } while (0)
+#define RTL_FE_TEST_PARSE_EOPNOTSUPP(data) do { return -EOPNOTSUPP; } while (0)
 
 static inline void rtl_fe_test_state_init(struct rtl_fe *fe) { }
 static inline void rtl_fe_test_global_init(void) { }
