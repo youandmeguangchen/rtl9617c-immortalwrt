@@ -5,6 +5,7 @@
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/etherdevice.h>
+#include <linux/export.h>
 #include <linux/if_arp.h>
 #include <linux/if_macvlan.h>
 #include <linux/if_vlan.h>
@@ -20,6 +21,8 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/soc/realtek/rtl9617c-fe-audit.h>
+#include <net/netfilter/nf_conntrack.h>
+#include <net/netfilter/nf_conntrack_extend.h>
 #include <linux/string.h>
 #include <linux/tcp.h>
 #include <linux/unaligned.h>
@@ -42,6 +45,14 @@
 #include "fe_napt6.h"
 #include "fe_tunnel.h"
 #include "rtl9617c_itu.h"
+
+/*
+ * Shared DPI-policy latch owned by built-in L3FE and written by the loadable
+ * DPI module.  Keeping the definition here avoids a built-in referencing a
+ * symbol exported only by a loadable module (kmod-nf-conntrack).
+ */
+u8 rtl9617c_fe_audit_policy;
+EXPORT_SYMBOL_GPL(rtl9617c_fe_audit_policy);
 
 #define FE_CONTROL_ENABLE		BIT(10)
 #define FE_CONTROL_FIELDS		(GENMASK(9, 4) | GENMASK(21, 16) | GENMASK(26, 24))
@@ -3183,31 +3194,6 @@ static int rtl_fe_police_bind(struct rtl_fe *fe, struct rtl_fe_rule *data,
 	return rtl_fe_hostpol_bind(fe, data, flow);
 }
 
-static rtl_fe_audit_lookup_fn __rcu rtl_fe_audit_hook;
-static DEFINE_MUTEX(rtl_fe_audit_hook_lock);
-
-int rtl_fe_register_audit_hook(rtl_fe_audit_lookup_fn fn)
-{
-	if (!fn)
-		return -EINVAL;
-	mutex_lock(&rtl_fe_audit_hook_lock);
-	rcu_assign_pointer(rtl_fe_audit_hook, fn);
-	mutex_unlock(&rtl_fe_audit_hook_lock);
-	return 0;
-}
-EXPORT_SYMBOL_GPL(rtl_fe_register_audit_hook);
-
-void rtl_fe_unregister_audit_hook(rtl_fe_audit_lookup_fn fn)
-{
-	mutex_lock(&rtl_fe_audit_hook_lock);
-	if (rcu_dereference_protected(rtl_fe_audit_hook,
-				      lockdep_is_held(&rtl_fe_audit_hook_lock)) == fn)
-		rcu_assign_pointer(rtl_fe_audit_hook, NULL);
-	mutex_unlock(&rtl_fe_audit_hook_lock);
-	synchronize_rcu();
-}
-EXPORT_SYMBOL_GPL(rtl_fe_unregister_audit_hook);
-
 static bool rtl_fe_audit_is_uplink(const struct rtl_fe_rule *data)
 {
 	bool in_br, out_br, in_ap, out_ap, egress_pppoe;
@@ -3243,72 +3229,52 @@ static bool rtl_fe_audit_is_uplink(const struct rtl_fe_rule *data)
 	return true;
 }
 
-static void rtl_fe_audit_bind(struct rtl_fe *fe, const struct rtl_fe_rule *data,
-			      struct rtl_fe_flow *flow)
+static int rtl_fe_audit_group_from_ct(const struct nf_conn *ct)
 {
-	struct rtl_fe_audit_tuple t;
-	rtl_fe_audit_lookup_fn fn;
-	int grp = 0;
-	unsigned int i;
+	const struct rtl9617c_ct_audit *audit;
+	u8 policy, state;
+
+	policy = READ_ONCE(rtl9617c_fe_audit_policy);
+	if ((policy & RTL9617C_FE_AUDIT_POLICY_ACTIVE) &&
+	    !(policy & RTL9617C_FE_AUDIT_POLICY_ENABLED))
+		return -1;
+	/* No active DPI policy, or no conntrack (tc-flower/mcast install):
+	 * preserve the legacy no-classification fallback group OTHER.
+	 */
+	if (!(policy & RTL9617C_FE_AUDIT_POLICY_ACTIVE) || !ct)
+		return 0;
+
+	audit = nf_ct_ext_find(ct, NF_CT_EXT_RTL9617C_AUDIT);
+	if (!audit)
+		return 0;
+
+	state = smp_load_acquire(&audit->state);
+	if (state == RTL9617C_CT_AUDIT_STATE_BLOCKED)
+		return -1;
+	if (state >= 1U && state <= RTL9617C_CT_AUDIT_GRP_MAX)
+		return (int)state;
+	return 0;
+}
+
+static void rtl_fe_audit_bind(struct rtl_fe *fe, const struct rtl_fe_rule *data,
+			      struct rtl_fe_flow *flow,
+			      const struct nf_conn *ct)
+{
+	bool uplink;
+	int grp;
 
 	if (!fe->te || !rtl_te_audit_is_enabled(fe->te) ||
 	    data->kind == RTL_FE_RULE_BRIDGE || data->action.bridge)
 		return;
 
-	memset(&t, 0, sizeof(t));
-	t.family = (data->kind == RTL_FE_RULE_IPV6) ? AF_INET6 : AF_INET;
-	t.proto = data->key.protocol;
-	t.cos = data->action.cos;
-	t.uplink = rtl_fe_audit_is_uplink(data);
-
-	if (t.uplink) {
-		t.sport = htons(data->key.source_port);
-		t.dport = htons(data->key.destination_port);
-		if (t.family == AF_INET) {
-			t.ip.v4.src = htonl(data->key.source[3]);
-			t.ip.v4.dst = htonl(data->key.destination[3]);
-		} else {
-			for (i = 0; i < 4; i++) {
-				t.ip.v6.src.s6_addr32[i] = htonl(data->key.source[i]);
-				t.ip.v6.dst.s6_addr32[i] = htonl(data->key.destination[i]);
-			}
-		}
-	} else {
-		/* Reply flow (WAN -> LAN): reverse into canonical LAN->remote 5-tuple,
-		 * undoing SNAT/NAPT6 via the DNAT destination translation fields.
-		 */
-		bool dnat = data->action.translate && data->action.translate_destination;
-
-		t.dport = htons(data->key.source_port);
-		t.sport = htons((dnat && data->action.port) ?
-				data->action.port : data->key.destination_port);
-		if (t.family == AF_INET) {
-			t.ip.v4.src = htonl(dnat ? data->action.address :
-						   data->key.destination[3]);
-			t.ip.v4.dst = htonl(data->key.source[3]);
-		} else {
-			for (i = 0; i < 4; i++) {
-				t.ip.v6.src.s6_addr32[i] =
-					htonl((dnat && data->action.translate_ipv6) ?
-					      data->action.address6[i] :
-					      data->key.destination[i]);
-				t.ip.v6.dst.s6_addr32[i] = htonl(data->key.source[i]);
-			}
-		}
-	}
-
-	rcu_read_lock();
-	fn = rcu_dereference(rtl_fe_audit_hook);
-	if (fn)
-		grp = fn(&t);
-	rcu_read_unlock();
-
+	grp = rtl_fe_audit_group_from_ct(ct);
 	if (grp < 0)
 		return;
 	if (grp == 0 || grp >= (int)RTL_TE_AUDIT_GROUPS)
 		grp = RTL_FE_AUDIT_GRP_OTHER;
 
-	flow->pol2_slot = t.uplink ? (u8)grp : (u8)(RTL_TE_AUDIT_GROUPS + grp);
+	uplink = rtl_fe_audit_is_uplink(data);
+	flow->pol2_slot = uplink ? (u8)grp : (u8)(RTL_TE_AUDIT_GROUPS + grp);
 	flow->pol2_bound = true;
 }
 
@@ -3612,7 +3578,8 @@ static bool rtl_fe_rule_equal(const struct rtl_fe_rule *a,
 }
 
 static int rtl_fe_install_new(struct rtl_fe *fe, struct rtl_fe_rule *data,
-			      unsigned long cookie, struct rtl_fe_flow **out)
+			      unsigned long cookie, const struct nf_conn *ct,
+			      struct rtl_fe_flow **out)
 {
 	struct rtl_fe_tunnel_binding tunnel = { };
 	u32 words[RTL_FE_KEY_WORDS], action[RTL_FE_ACTION_MAX_WORDS];
@@ -3758,7 +3725,7 @@ static int rtl_fe_install_new(struct rtl_fe *fe, struct rtl_fe_rule *data,
 	ret = rtl_fe_police_bind(fe, data, flow);
 	if (ret)
 		goto rollback;
-	rtl_fe_audit_bind(fe, data, flow);
+	rtl_fe_audit_bind(fe, data, flow, ct);
 	if (fe->te && data->input &&
 	    !rtl_te_port_pol3_slot(fe->te, data->input->source,
 				   &flow->pol3_slot))
@@ -3908,7 +3875,8 @@ rollback:
 }
 
 int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
-		   unsigned long cookie, struct rtl_fe_flow **out)
+		   unsigned long cookie, const struct nf_conn *ct,
+		   struct rtl_fe_flow **out)
 {
 	struct rtl_fe *fe = port->fe;
 	struct rtl_fe_flow *existing;
@@ -3926,11 +3894,11 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 	    !netif_carrier_ok(data->output->netdev))
 		return -EAGAIN;
 	if (!cookie)
-		return rtl_fe_install_new(fe, data, cookie, out);
+		return rtl_fe_install_new(fe, data, cookie, ct, out);
 
 	existing = rtl_fe_flow_find(fe, cookie);
 	if (!existing)
-		return rtl_fe_install_new(fe, data, cookie, out);
+		return rtl_fe_install_new(fe, data, cookie, ct, out);
 	if (existing->deleting || !existing->hashed ||
 	    !existing->published || !existing->installed ||
 	    READ_ONCE(existing->owner_cookie) != (u64)cookie) {
@@ -3966,7 +3934,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 			atomic64_inc(&fe->offload_stats.refresh_replace_fail);
 			return ret;
 		}
-		ret = rtl_fe_install_new(fe, data, cookie, out);
+		ret = rtl_fe_install_new(fe, data, cookie, ct, out);
 		if (!ret) {
 			atomic64_inc(&fe->offload_stats.refresh_replace_success);
 			return 0;
@@ -3976,7 +3944,7 @@ int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *data,
 			atomic64_inc(&fe->offload_stats.refresh_rollback_fail);
 			return ret;
 		}
-		if (!rtl_fe_install_new(fe, &old_rule, cookie, NULL))
+		if (!rtl_fe_install_new(fe, &old_rule, cookie, ct, NULL))
 			atomic64_inc(&fe->offload_stats.refresh_rollback_success);
 		else
 			atomic64_inc(&fe->offload_stats.refresh_rollback_fail);
@@ -4291,7 +4259,7 @@ static int rtl_fe_block_cb(enum tc_setup_type type, void *type_data, void *priv)
 			data.binding = binding;
 			RTL_FE_TEST_STAGE(tstage, RTL_FE_TEST_STAGE_INSTALL);
 			atomic64_inc(&fe->offload_stats.install_attempts);
-			ret = rtl_fe_install(port, &data, cls->cookie, NULL);
+			ret = rtl_fe_install(port, &data, cls->cookie, cls->ct, NULL);
 			if (!ret)
 				atomic64_inc(&fe->offload_stats.install_success);
 			else

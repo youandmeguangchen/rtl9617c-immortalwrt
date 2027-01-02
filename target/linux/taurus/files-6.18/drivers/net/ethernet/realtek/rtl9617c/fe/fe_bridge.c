@@ -690,7 +690,7 @@ static int rtl_fe_bridge_learn(struct rtl_fe_bridge *bridge,
 		return -ENOSPC;
 	}
 
-	ret = rtl_fe_install(data.input, &data, 0, &flow);
+	ret = rtl_fe_install(data.input, &data, 0, NULL, &flow);
 	if (ret)
 		return ret;
 

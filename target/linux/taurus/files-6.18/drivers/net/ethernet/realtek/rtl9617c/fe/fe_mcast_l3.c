@@ -1157,7 +1157,7 @@ static int rtl_fe_mcast_l3_learn(struct rtl_fe_mcast_l3 *l3,
 	if (ret)
 		goto fail_group;
 
-	ret = rtl_fe_install(in_port, &data, 0, &flow);
+	ret = rtl_fe_install(in_port, &data, 0, NULL, &flow);
 	if (!flow)
 		goto fail_group;
 

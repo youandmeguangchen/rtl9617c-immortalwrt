@@ -1,0 +1,31 @@
+--- a/include/net/flow_offload.h
++++ b/include/net/flow_offload.h
+@@ -6,6 +6,8 @@
+ #include <linux/netlink.h>
+ #include <net/flow_dissector.h>
+ 
++struct nf_conn;
++
+ struct flow_match {
+ 	struct flow_dissector	*dissector;
+ 	void			*mask;
+@@ -698,6 +700,8 @@
+ 	struct flow_rule *rule;
+ 	struct flow_stats stats;
+ 	u32 classid;
++	/* Optional borrowed conntrack passed by nf_flow_table offload; may be NULL. */
++	const struct nf_conn *ct;
+ };
+ 
+ enum offload_act_command  {
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -1292,6 +1292,8 @@
+ 
+ 	nf_flow_offload_init(&cls_flow, proto, priority, cmd,
+ 			     &flow->tuplehash[dir].tuple, &extack);
++	/* Borrowed pointer: flow->ct stays alive for the whole work item. */
++	cls_flow.ct = flow->ct;
+ 	if (cmd == FLOW_CLS_REPLACE)
+ 		cls_flow.rule = flow_rule->rule;
+ 

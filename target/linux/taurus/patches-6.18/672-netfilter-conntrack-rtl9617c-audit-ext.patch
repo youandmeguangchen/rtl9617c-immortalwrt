@@ -1,0 +1,70 @@
+--- a/include/net/netfilter/nf_conntrack_extend.h
++++ b/include/net/netfilter/nf_conntrack_extend.h
+@@ -31,6 +31,7 @@
+ #if IS_ENABLED(CONFIG_NET_ACT_CT)
+ 	NF_CT_EXT_ACT_CT,
+ #endif
++	NF_CT_EXT_RTL9617C_AUDIT,
+ 	NF_CT_EXT_NUM,
+ };
+ 
+--- a/net/netfilter/nf_conntrack_extend.c
++++ b/net/netfilter/nf_conntrack_extend.c
+@@ -24,6 +24,7 @@
+ #include <net/netfilter/nf_conntrack_synproxy.h>
+ #include <net/netfilter/nf_conntrack_act_ct.h>
+ #include <net/netfilter/nf_nat.h>
++#include <linux/soc/realtek/rtl9617c-fe-audit.h>
+ 
+ #define NF_CT_EXT_PREALLOC	128u /* conntrack events are on by default */
+ 
+@@ -52,12 +53,13 @@
+ #if IS_ENABLED(CONFIG_NET_ACT_CT)
+ 	[NF_CT_EXT_ACT_CT] = sizeof(struct nf_conn_act_ct_ext),
+ #endif
++	[NF_CT_EXT_RTL9617C_AUDIT] = sizeof(struct rtl9617c_ct_audit),
+ };
+ 
+ static __always_inline unsigned int total_extension_size(void)
+ {
+ 	/* remember to add new extensions below */
+-	BUILD_BUG_ON(NF_CT_EXT_NUM > 10);
++	BUILD_BUG_ON(NF_CT_EXT_NUM > 11);
+ 
+ 	return sizeof(struct nf_ct_ext) +
+ 	       sizeof(struct nf_conn_help)
+@@ -84,6 +86,7 @@
+ #if IS_ENABLED(CONFIG_NET_ACT_CT)
+ 		+ sizeof(struct nf_conn_act_ct_ext)
+ #endif
++		+ sizeof(struct rtl9617c_ct_audit)
+ 	;
+ }
+ 
+--- a/net/netfilter/nf_conntrack_core.c
++++ b/net/netfilter/nf_conntrack_core.c
+@@ -40,6 +40,7 @@
+ #include <net/netfilter/nf_conntrack_helper.h>
+ #include <net/netfilter/nf_conntrack_core.h>
+ #include <net/netfilter/nf_conntrack_extend.h>
++#include <linux/soc/realtek/rtl9617c-fe-audit.h>
+ #include <net/netfilter/nf_conntrack_acct.h>
+ #include <net/netfilter/nf_conntrack_ecache.h>
+ #include <net/netfilter/nf_conntrack_zones.h>
+@@ -1772,6 +1773,16 @@
+ 	if (IS_ERR(ct))
+ 		return ERR_CAST(ct);
+ 
++	/* Best-effort pre-allocation before confirm; zero state means
++	 * "not classified".  OOM leaves the extension absent: DPI still works
++	 * (its write is a no-op) and FE falls back to OTHER(31).  Do not turn
++	 * every new connection into an allocation failure source.  Existing
++	 * extensions are checked first because nf_ct_ext_add() also returns
++	 * NULL when the requested extension already exists.
++	 */
++	if (!nf_ct_ext_exist(ct, NF_CT_EXT_RTL9617C_AUDIT))
++		(void)nf_ct_ext_add(ct, NF_CT_EXT_RTL9617C_AUDIT, GFP_ATOMIC);
++
+ 	if (!nf_ct_add_synproxy(ct, tmpl)) {
+ 		nf_conntrack_free(ct);
+ 		return ERR_PTR(-ENOMEM);

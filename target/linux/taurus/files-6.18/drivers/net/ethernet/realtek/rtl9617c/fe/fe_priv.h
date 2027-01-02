@@ -498,8 +498,11 @@ static inline bool rtl_fe_use_deep_queue(const struct rtl_fe *fe,
 struct rtl_fe_port *rtl_fe_port_find(struct rtl_fe *fe, struct net_device *netdev);
 struct rtl_fe_flow *rtl_fe_flow_find(struct rtl_fe *fe, unsigned long cookie);
 int rtl_fe_vlan_tpid(__be16 protocol);
+struct nf_conn;
+
 int rtl_fe_install(struct rtl_fe_port *port, struct rtl_fe_rule *rule,
-		   unsigned long cookie, struct rtl_fe_flow **out);
+		   unsigned long cookie, const struct nf_conn *ct,
+		   struct rtl_fe_flow **out);
 int rtl_fe_delete(struct rtl_fe *fe, struct rtl_fe_flow *flow);
 void rtl_fe_invalidate_wifi_mac(struct rtl_fe *fe, const u8 *addr);
 int rtl_fe_napt6_reload(struct rtl_fe *fe);
